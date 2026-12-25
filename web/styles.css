@@ -270,7 +270,8 @@ html, body {
 .controls-row {
   display: flex;
   justify-content: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .pill-btn {

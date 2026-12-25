@@ -1,5 +1,7 @@
 (() => {
   const STORAGE_KEY = "jbl_smart_hub_pwa_v1";
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
   const defaultSettings = {
     provider: "gemini",
@@ -7,7 +9,7 @@
     apiKey: "",
     wakeWordsRaw: "ei jbl, ok jbl, jarvis, alexa",
     city: "São Paulo",
-    continuous: true,
+    continuous: !isIOS, // No Safari iOS, toque para falar é mais confiável; pode ativar nos Ajustes
     wakeLock: true,
     haUrl: "",
     haToken: "",
@@ -23,11 +25,11 @@
   let silenceTimer = null;
   let wakeLockSentinel = null;
   let audioCtx = null;
+  let ttsUnlocked = false;
   let activeTimers = [];
   let haDevices = [];
   let history = [];
 
-  // DOM Elements
   const els = {
     statusDot: document.getElementById("statusDot"),
     audioHint: document.getElementById("audioHint"),
@@ -37,6 +39,7 @@
     liveTranscript: document.getElementById("liveTranscript"),
     toggleHubBtn: document.getElementById("toggleHubBtn"),
     speakNowBtn: document.getElementById("speakNowBtn"),
+    testAudioBtn: document.getElementById("testAudioBtn"),
     timersStrip: document.getElementById("timersStrip"),
     devicesStrip: document.getElementById("devicesStrip"),
     feed: document.getElementById("feed"),
@@ -90,7 +93,7 @@
       .trim();
   }
 
-  // MARK: - Audio Chimes (Web Audio API)
+  // MARK: - iOS Safari Audio & SpeechSynthesis Synchronous Unlock
 
   function ensureAudioContext() {
     if (!audioCtx) {
@@ -99,6 +102,22 @@
     }
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function unlockIOSAudioSync() {
+    ensureAudioContext();
+    if (!ttsUnlocked && "speechSynthesis" in window) {
+      try {
+        const u = new SpeechSynthesisUtterance(" ");
+        u.lang = "pt-BR";
+        u.volume = 0;
+        u.rate = 10;
+        window.speechSynthesis.speak(u);
+        ttsUnlocked = true;
+      } catch {
+        // Ignora
+      }
     }
   }
 
@@ -129,7 +148,7 @@
         osc.type = "sine";
         osc.frequency.setValueAtTime(freq, time);
         gain.gain.setValueAtTime(0.0001, time);
-        gain.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.35 : 0.2, time + 0.02);
+        gain.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.38 : 0.22, time + 0.02);
         gain.gain.exponentialRampToValueAtTime(0.0001, time + dur);
         osc.connect(gain);
         gain.connect(audioCtx.destination);
@@ -154,7 +173,7 @@
         wakeLockSentinel = null;
       }
     } catch {
-      // Ignora se o navegador não suportar ou estiver em segundo plano
+      // Ignora
     }
   }
 
@@ -210,27 +229,11 @@
     els.feed.scrollTop = els.feed.scrollHeight;
   }
 
-  // MARK: - MediaSession (Botão Play/Pause da JBL quando mídia estiver ativa)
-
-  function setupMediaSession() {
-    if (!("mediaSession" in navigator)) return;
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: "JBL Smart Hub",
-      artist: "Assistente de Voz"
-    });
-    try {
-      navigator.mediaSession.setActionHandler("play", () => startCommandCapture("Botão JBL"));
-      navigator.mediaSession.setActionHandler("pause", () => interruptAll());
-    } catch {
-      // Alguns navegadores ignoram handlers sem elemento <audio>
-    }
-  }
-
-  // MARK: - Speech Recognition (Web Speech API)
+  // MARK: - Speech Recognition (iOS Safari Safe)
 
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
-  function stopRecognition() {
+  function stopRecognition(useStop = false) {
     clearTimeout(silenceTimer);
     silenceTimer = null;
     if (recognition) {
@@ -239,15 +242,18 @@
       r.onend = null;
       r.onerror = null;
       r.onresult = null;
-      try { r.abort(); } catch {}
+      try {
+        if (useStop) r.stop();
+        else r.abort();
+      } catch {}
     }
   }
 
   function startRecognition(captureMode) {
-    stopRecognition();
+    stopRecognition(false);
 
     if (!SpeechRecognition) {
-      setState("standby", "Reconhecimento de voz não suportado neste navegador. Use o campo de texto abaixo.");
+      setState("standby", "Este navegador não suporta reconhecimento de voz. Use o campo de texto abaixo.");
       return;
     }
 
@@ -258,12 +264,14 @@
     const rec = new SpeechRecognition();
     rec.lang = "pt-BR";
     rec.interimResults = true;
-    rec.continuous = true;
+    // No iOS Safari, continuous=false no modo comando é muito mais estável
+    rec.continuous = captureMode ? !isIOS : true;
+    rec.maxAlternatives = 1;
     recognition = rec;
 
     if (captureMode) {
-      setState("listening", "Ouvindo seu comando...");
-      scheduleSilenceFinish(5500);
+      setState("listening", "Ouvindo... pode falar agora!");
+      scheduleSilenceFinish(6500);
     } else {
       const firstWake = getWakeWords()[0] || "ei jbl";
       setState("wake", `Diga “${firstWake}” ou toque no orbe`);
@@ -271,7 +279,7 @@
 
     rec.onresult = (event) => {
       let fullText = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
+      for (let i = 0; i < event.results.length; i++) {
         fullText += event.results[i][0].transcript + " ";
       }
       const cleaned = fullText.trim();
@@ -295,15 +303,27 @@
       } else {
         commandBuffer = cleaned;
         els.liveTranscript.textContent = `“${cleaned}”`;
-        scheduleSilenceFinish(1800);
+        const lastResult = event.results[event.results.length - 1];
+        if (lastResult && lastResult.isFinal) {
+          scheduleSilenceFinish(700);
+        } else {
+          scheduleSilenceFinish(2000);
+        }
       }
     };
 
     rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      const errCode = e.error || "desconhecido";
+      if (errCode === "not-allowed" || errCode === "service-not-allowed") {
         hubRunning = false;
-        stopRecognition();
-        setState("standby", "Permissão de microfone negada no Safari.");
+        stopRecognition(false);
+        setState("standby", "Microfone bloqueado pelo Safari. Em Ajustes > Safari > Microfone, permita o acesso (ou abra no Safari em vez da Tela de Início).");
+      } else if (errCode === "no-speech") {
+        if (isCapturingCommand) {
+          setState("standby", "Não ouvi nada. Toque no orbe ou em Falar Agora e fale perto do microfone.");
+        }
+      } else if (errCode !== "aborted") {
+        setState("standby", `Erro de voz (${errCode}). Toque em Falar Agora ou digite abaixo.`);
       }
     };
 
@@ -311,21 +331,25 @@
       if (recognition !== rec) return;
       if (isCapturingCommand && commandBuffer.trim()) {
         finishCommandCapture();
+      } else if (isCapturingCommand) {
+        isCapturingCommand = false;
+        setState("standby", "Nenhum comando captado. Toque no orbe ou em Falar Agora.");
       } else if (hubRunning && settings.continuous && state !== "thinking" && state !== "speaking") {
         setTimeout(() => {
           if (hubRunning && state !== "thinking" && state !== "speaking") {
             startRecognition(false);
           }
-        }, 450);
+        }, 500);
       } else if (!hubRunning) {
         setState("standby", "Hub pausado");
       }
     };
 
     try {
+      // Chamada SÍNCRONA dentro do clique para respeitar a política de gesto do iOS Safari!
       rec.start();
-    } catch {
-      // Safari pode lançar se start() for chamado muito rápido
+    } catch (err) {
+      setState("standby", `Não foi possível iniciar o microfone: ${err.message}`);
     }
   }
 
@@ -340,7 +364,7 @@
     if (!isCapturingCommand) return;
     const text = commandBuffer.trim();
     isCapturingCommand = false;
-    stopRecognition();
+    stopRecognition(true);
     els.liveTranscript.textContent = "";
 
     if (!text) {
@@ -351,22 +375,20 @@
     handleCommand(text);
   }
 
-  function startCommandCapture(source = "Manual") {
-    ensureAudioContext();
+  function startCommandCapture() {
+    // 100% síncrono no toque do usuário (crucial no iPhone!)
+    unlockIOSAudioSync();
     window.speechSynthesis?.cancel();
     if (!hubRunning) {
       hubRunning = true;
       updateWakeLock();
-      setupMediaSession();
     }
-    playChime("wake");
-    setState("listening", `Ouvindo (${source})...`);
-    setTimeout(() => startRecognition(true), 240);
+    startRecognition(true);
   }
 
   function interruptAll() {
     window.speechSynthesis?.cancel();
-    stopRecognition();
+    stopRecognition(false);
     els.liveTranscript.textContent = "";
     resumeIdle();
   }
@@ -379,12 +401,12 @@
     if (settings.continuous) {
       startRecognition(false);
     } else {
-      stopRecognition();
+      stopRecognition(false);
       setState("standby", "Pronto • Toque no orbe ou em Falar Agora");
     }
   }
 
-  // MARK: - Speech Synthesis (TTS)
+  // MARK: - Speech Synthesis (TTS) com atraso de rota Bluetooth no iOS
 
   function speak(text, onDone) {
     const clean = (text || "").replace(/[*#`]/g, "").trim();
@@ -393,33 +415,37 @@
       return;
     }
 
-    stopRecognition();
-    window.speechSynthesis.cancel();
+    stopRecognition(true);
     setState("speaking", "Respondendo na JBL Go 2...");
 
-    const utter = new SpeechSynthesisUtterance(clean);
-    utter.lang = "pt-BR";
-    utter.rate = 1.04;
+    // Aguarda 350ms no iOS para o Bluetooth voltar do microfone (HFP) para o alto-falante (A2DP)
+    const delay = isIOS ? 350 : 50;
+    setTimeout(() => {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = "pt-BR";
+      utter.rate = 1.02;
+      utter.volume = 1.0;
 
-    const voices = window.speechSynthesis.getVoices();
-    const ptVoice =
-      voices.find(v => v.lang.toLowerCase().startsWith("pt-br") && /luciana|fernanda|google|enhanced/i.test(v.name)) ||
-      voices.find(v => v.lang.toLowerCase().startsWith("pt"));
-    if (ptVoice) utter.voice = ptVoice;
+      const voices = window.speechSynthesis.getVoices();
+      const ptVoice =
+        voices.find(v => v.lang.toLowerCase().startsWith("pt-br") && /luciana|fernanda|google|enhanced/i.test(v.name)) ||
+        voices.find(v => v.lang.toLowerCase().startsWith("pt"));
+      if (ptVoice) utter.voice = ptVoice;
 
-    let finished = false;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      onDone?.();
-    };
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        onDone?.();
+      };
 
-    utter.onend = done;
-    utter.onerror = done;
-    window.speechSynthesis.speak(utter);
+      utter.onend = done;
+      utter.onerror = done;
+      window.speechSynthesis.speak(utter);
 
-    // Fallback de segurança caso o Safari não dispare onend em frases longas
-    setTimeout(done, Math.max(4000, clean.length * 110));
+      setTimeout(done, Math.max(4500, clean.length * 120));
+    }, delay);
   }
 
   // MARK: - Timers
@@ -490,7 +516,7 @@
     renderTimers();
   }, 1000);
 
-  // MARK: - Weather (Open-Meteo, 100% gratuito)
+  // MARK: - Weather (Open-Meteo)
 
   async function fetchWeather(city) {
     const q = encodeURIComponent(city || settings.city || "São Paulo");
@@ -516,7 +542,7 @@
     };
   }
 
-  // MARK: - Home Assistant & Webhooks & Shortcuts
+  // MARK: - Home Assistant & Webhooks
 
   async function syncHomeAssistant() {
     const base = settings.haUrl.trim().replace(/\/+$/, "");
@@ -583,7 +609,7 @@
     }
   }
 
-  // MARK: - Assistant Brain (Local Intents + Gemini / OpenAI)
+  // MARK: - Assistant Brain
 
   function extractSeconds(text) {
     const re = /(\d+)\s*(hora|horas|minuto|minutos|min|segundo|segundos|seg)/g;
@@ -758,8 +784,7 @@ SEMPRE responda em JSON válido:
       return { reply, tool: info };
     }
     if (action === "run_shortcut" && p.name) {
-      const url = `shortcuts://run-shortcut?name=${encodeURIComponent(p.name)}`;
-      window.location.href = url;
+      window.location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(p.name)}`;
       return { reply, tool: `Atalho: ${p.name}` };
     }
     if (action === "trigger_webhook" && p.name) {
@@ -882,30 +907,40 @@ SEMPRE responda em JSON válido:
   // MARK: - Main Button Events
 
   els.toggleHubBtn.onclick = () => {
-    ensureAudioContext();
+    unlockIOSAudioSync();
     if (hubRunning) {
       hubRunning = false;
       window.speechSynthesis?.cancel();
-      stopRecognition();
+      stopRecognition(false);
       updateWakeLock();
       setState("standby", "Hub pausado");
     } else {
       hubRunning = true;
       playChime("wake");
       updateWakeLock();
-      setupMediaSession();
       if (settings.haUrl && settings.haToken) syncHomeAssistant();
-      resumeIdle();
+      if (settings.continuous) {
+        startRecognition(false);
+      } else {
+        setState("standby", "Hub ativo! Toque no orbe ou em Falar Agora.");
+      }
     }
   };
 
-  els.speakNowBtn.onclick = () => startCommandCapture("Botão Falar");
+  els.speakNowBtn.onclick = () => startCommandCapture();
+
+  els.testAudioBtn.onclick = () => {
+    unlockIOSAudioSync();
+    playChime("wake");
+    appendMessage("system", "Testando saída de áudio na JBL Go 2...", "Teste de Áudio");
+    speak("Olá! Sua JBL Go 2 está conectada e pronta para responder.", resumeIdle);
+  };
 
   els.voiceOrb.onclick = () => {
     if (state === "listening" || state === "speaking") {
       interruptAll();
     } else {
-      startCommandCapture("Toque no orbe");
+      startCommandCapture();
     }
   };
 
@@ -914,18 +949,16 @@ SEMPRE responda em JSON válido:
     const val = els.textInput.value.trim();
     if (!val) return;
     els.textInput.value = "";
-    ensureAudioContext();
-    stopRecognition();
+    unlockIOSAudioSync();
+    stopRecognition(false);
     window.speechSynthesis?.cancel();
     handleCommand(val);
   };
 
-  // Carrega vozes no Safari iOS
   if ("speechSynthesis" in window) {
     window.speechSynthesis.getVoices();
   }
 
-  // Registra Service Worker para modo PWA
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }

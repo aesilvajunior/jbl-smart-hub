@@ -17,7 +17,7 @@ final class SmartHubCoordinator: ObservableObject {
     @Published var statusBanner: String = "Toque em Ativar Hub para conectar sua JBL Go 2"
     @Published var isHubRunning: Bool = false
 
-    let settings: AppSettings
+    var settings: AppSettings
     let audioManager: BluetoothAudioManager
     let remoteController: RemoteButtonController
     let voiceEngine: VoiceEngine

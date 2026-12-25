@@ -1,0 +1,20 @@
+{
+  "name": "JBL Smart Hub",
+  "short_name": "JBL Hub",
+  "description": "Transforme sua JBL Go 2 em uma central inteligente com IA, voz, timers, clima e casa inteligente.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090b12",
+  "theme_color": "#090b12",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

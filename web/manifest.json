@@ -1,13 +1,13 @@
 {
-  "name": "Aura",
-  "short_name": "Aura",
-  "description": "Central inteligente minimalista para sua JBL Go 2.",
+  "name": "May",
+  "short_name": "May",
+  "description": "Sua assistente inteligente minimalista na JBL Go 2.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#000000",
-  "theme_color": "#000000",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "lang": "pt-BR",
   "icons": [
     {

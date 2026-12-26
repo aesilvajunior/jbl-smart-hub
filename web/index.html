@@ -3,68 +3,84 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#000000" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Aura" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="May" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="./styles.css" />
-  <title>Aura</title>
+  <title>May</title>
 </head>
 <body>
   <div class="canvas">
     <header class="top-chrome">
-      <div class="wordmark">
-        <span id="statusDot" class="dot"></span>
-        <span>aura</span>
+      <div class="title-block">
+        <div class="title-main">Me pergunte qualquer coisa...</div>
+        <div class="title-sub">May</div>
       </div>
-      <button id="openSettingsBtn" class="ghost-btn" aria-label="Ajustes">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <circle cx="5" cy="12" r="1.5" fill="currentColor"/>
-          <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
-          <circle cx="19" cy="12" r="1.5" fill="currentColor"/>
-        </svg>
-      </button>
+
+      <div class="top-actions">
+        <button id="openSettingsBtn" class="icon-ghost" aria-label="Ajustes">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="1.7"/>
+            <circle cx="12" cy="12" r="1.7"/>
+            <circle cx="19" cy="12" r="1.7"/>
+          </svg>
+        </button>
+        <button id="closeSessionBtn" class="icon-ghost" aria-label="Encerrar conversa">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
     </header>
 
     <main class="center-stage">
-      <button id="voiceOrb" class="orb-button" data-state="standby" aria-label="Conversar com Aura">
-        <span class="orb-aura"></span>
-        <span class="orb-ring"></span>
-        <span class="orb-sphere"></span>
+      <button id="voiceOrb" class="orb-button" data-state="standby" aria-label="Conversar com a May">
+        <span class="orb-glow"></span>
+        <span class="orb-shell">
+          <span class="silk-layer silk-a"></span>
+          <span class="silk-layer silk-b"></span>
+          <span class="silk-layer silk-c"></span>
+        </span>
       </button>
-
-      <div class="whisper-area">
-        <div id="whisperMain" class="whisper-main">toque para conversar</div>
-        <div id="whisperSub" class="whisper-sub"></div>
-      </div>
     </main>
 
-    <footer class="bottom-chrome">
+    <footer class="bottom-section">
       <div id="statusPills" class="timers-minimal"></div>
-      <button id="toggleKeyboardBtn" class="ghost-btn" aria-label="Digitar comando">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="6" width="18" height="12" rx="2.5"/>
-          <path d="M7 10h.01M11 10h.01M15 10h.01M17 10h.01M8 14h8"/>
-        </svg>
-      </button>
+      <div id="whisperSub" class="whisper-sub"></div>
+
+      <div class="bottom-controls">
+        <button id="micToggleBtn" class="circle-btn" aria-label="Ativar ou pausar microfone">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="9" y="3" width="6" height="11" rx="3"/>
+            <path d="M6 11a6 6 0 0 0 12 0h-1.8a4.2 4.2 0 0 1-8.4 0H6zm5.1 7.9V21h1.8v-2.1A7.5 7.5 0 0 0 19.5 11h-1.8a5.7 5.7 0 0 1-11.4 0H4.5a7.5 7.5 0 0 0 6.6 7.9z"/>
+          </svg>
+        </button>
+
+        <div id="whisperMain" class="whisper-main">Toque para conversar</div>
+
+        <button id="toggleKeyboardBtn" class="circle-btn" aria-label="Digitar para a May">
+          <span class="ti-label">TI</span>
+        </button>
+      </div>
     </footer>
   </div>
 
-  <!-- Optional minimalist text input drawer -->
+  <!-- Optional light text input drawer -->
   <form id="textForm" class="command-drawer">
-    <input id="textInput" type="text" placeholder="escreva para a Aura..." autocomplete="off" />
+    <input id="textInput" type="text" placeholder="Escreva para a May..." autocomplete="off" />
     <button type="submit" class="drawer-send" aria-label="Enviar">↑</button>
   </form>
 
-  <!-- Minimal Settings Sheet -->
+  <!-- Minimal Light Settings Sheet -->
   <div id="settingsModal" class="modal-backdrop">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2>aura · ajustes</h2>
-        <button id="closeSettingsBtn" class="pill-btn solid">concluir</button>
+        <h2>May · Ajustes</h2>
+        <button id="closeSettingsBtn" class="pill-btn solid">Concluir</button>
       </div>
 
       <div class="field-group">
@@ -83,7 +99,7 @@
           </select>
         </label>
         <label>
-          Voz da Aura
+          Voz da May
           <select id="setVoice">
             <option value="Aoede">Aoede (feminina · calorosa)</option>
             <option value="Kore">Kore (feminina · clara)</option>
@@ -104,7 +120,7 @@
         <h3>Você &amp; Memória</h3>
         <label>
           Seu nome
-          <input id="setUserName" type="text" placeholder="Como a Aura deve te chamar" />
+          <input id="setUserName" type="text" placeholder="Como a May deve te chamar" />
         </label>
         <label>
           Sua cidade (clima &amp; briefing)
@@ -121,7 +137,7 @@
       </div>
 
       <details class="field-group">
-        <summary style="cursor:pointer; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:rgba(255,255,255,0.45);">Avançado · Casa Inteligente</summary>
+        <summary style="cursor:pointer; font-size:11px; font-weight:600; letter-spacing:0.08em; text-transform:uppercase; color:#8e8e93;">Avançado · Casa Inteligente</summary>
         <div style="display:flex; flex-direction:column; gap:10px; margin-top:12px;">
           <label>
             URL do Home Assistant

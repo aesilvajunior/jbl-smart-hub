@@ -38,11 +38,12 @@
   let haDevices = [];
 
   const els = {
-    statusDot: document.getElementById("statusDot"),
     voiceOrb: document.getElementById("voiceOrb"),
     whisperMain: document.getElementById("whisperMain"),
     whisperSub: document.getElementById("whisperSub"),
     statusPills: document.getElementById("statusPills"),
+    micToggleBtn: document.getElementById("micToggleBtn"),
+    closeSessionBtn: document.getElementById("closeSessionBtn"),
     toggleKeyboardBtn: document.getElementById("toggleKeyboardBtn"),
     textForm: document.getElementById("textForm"),
     textInput: document.getElementById("textInput"),
@@ -154,7 +155,9 @@
   function setState(newState, mainText, subText) {
     state = newState;
     els.voiceOrb.dataset.state = newState;
-    els.statusDot.classList.toggle("active", newState !== "standby");
+    if (els.micToggleBtn) {
+      els.micToggleBtn.classList.toggle("active", newState !== "standby");
+    }
     if (newState === "standby") {
       els.voiceOrb.style.setProperty("--level", "0");
     }
@@ -334,7 +337,7 @@
       ? haDevices.slice(0, 30).map(d => `- ${d.id} (${d.name}): ${d.state}`).join("\n")
       : "";
 
-    return `Você é Aura, uma assistente inteligente minimalista e calorosa rodando na caixinha JBL Go 2 do usuário.
+    return `Você é a May (se pronuncia "Mei", homenagem carinhosa à gatinha do usuário), uma assistente inteligente minimalista e acolhedora rodando na caixinha JBL Go 2 do usuário.
 Fale sempre em português do Brasil de forma natural, humana, descontraída e objetiva (respostas curtas e gostosas de ouvir, sem listas longas).
 Data e hora atual: ${nowStr}. Cidade padrão: ${settings.city}.
 
@@ -346,7 +349,7 @@ Instruções especiais:
 - Quando o usuário pedir som ambiente (chuva, lareira, ruído branco, oceano, relaxante), com ou sem tempo para desligar, chame play_ambient_sound.
 - Quando o usuário pedir para tocar algo no Spotify, chame open_spotify.
 - Quando o usuário revelar o nome, preferências ou pedir para você lembrar algo, chame remember_fact.
-- Quando o usuário se despedir ("tchau Aura", "pode desligar", "encerrar"), despeça-se brevemente e chame end_session.`;
+- Quando o usuário se despedir ("tchau May", "tchau Mei", "pode desligar", "encerrar"), despeça-se brevemente e chame end_session.`;
   }
 
   function buildToolsConfig() {
@@ -951,7 +954,7 @@ Instruções especiais:
 
   // MARK: - Orb Tap & Optional Text Drawer
 
-  els.voiceOrb.onclick = () => {
+  function toggleLiveFromUser() {
     els.textForm.classList.remove("open");
     ensureAudioContext();
     activeModelIndex = 0;
@@ -961,7 +964,19 @@ Instruções especiais:
     } else {
       startLiveSession();
     }
-  };
+  }
+
+  els.voiceOrb.onclick = toggleLiveFromUser;
+  if (els.micToggleBtn) els.micToggleBtn.onclick = toggleLiveFromUser;
+  if (els.closeSessionBtn) {
+    els.closeSessionBtn.onclick = () => {
+      els.textForm.classList.remove("open");
+      if (ws || state !== "standby") {
+        disconnectLiveSession(true);
+      }
+      window.AuraAmbientEngine.stop(true);
+    };
+  }
 
   els.toggleKeyboardBtn.onclick = () => {
     const open = els.textForm.classList.toggle("open");

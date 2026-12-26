@@ -1,4 +1,4 @@
-const CACHE_NAME = "aura-hub-v6";
+const CACHE_NAME = "may-hub-v7";
 const ASSETS = [
   "./",
   "./index.html",

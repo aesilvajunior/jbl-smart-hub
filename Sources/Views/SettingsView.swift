@@ -115,7 +115,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationTitle("aura · ajustes")
+            .navigationTitle("May · Ajustes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

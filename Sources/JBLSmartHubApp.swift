@@ -7,7 +7,7 @@ struct JBLSmartHubApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(coordinator: coordinator)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.light)
         }
     }
 }

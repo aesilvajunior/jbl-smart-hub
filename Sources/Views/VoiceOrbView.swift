@@ -5,90 +5,107 @@ struct VoiceOrbView: View {
     let audioLevel: Float
     let onTap: () -> Void
 
-    @State private var breathe = false
+    @State private var drift = false
 
-    private var coreHighlight: Color {
+    private var shadowColor: Color {
         switch state {
-        case .standby: return Color(red: 0.88, green: 0.91, blue: 0.95)
-        case .listeningWakeWord: return Color(red: 0.88, green: 0.95, blue: 1.0)
-        case .listeningCommand: return Color(red: 1.0, green: 0.93, blue: 0.84)
-        case .thinking: return Color(red: 0.93, green: 0.91, blue: 1.0)
-        case .speaking: return Color(red: 0.82, green: 0.98, blue: 0.90)
-        }
-    }
-
-    private var midColor: Color {
-        switch state {
-        case .standby: return Color(red: 0.39, green: 0.45, blue: 0.55)
-        case .listeningWakeWord: return Color(red: 0.22, green: 0.74, blue: 0.97)
-        case .listeningCommand: return Color(red: 0.98, green: 0.57, blue: 0.24)
-        case .thinking: return Color(red: 0.65, green: 0.55, blue: 0.98)
-        case .speaking: return Color(red: 0.20, green: 0.83, blue: 0.60)
-        }
-    }
-
-    private var deepColor: Color {
-        switch state {
-        case .standby: return Color(red: 0.06, green: 0.09, blue: 0.16)
-        case .listeningWakeWord: return Color(red: 0.05, green: 0.29, blue: 0.43)
-        case .listeningCommand: return Color(red: 0.49, green: 0.18, blue: 0.07)
-        case .thinking: return Color(red: 0.23, green: 0.03, blue: 0.39)
-        case .speaking: return Color(red: 0.02, green: 0.31, blue: 0.23)
-        }
-    }
-
-    private var auraOpacity: Double {
-        switch state {
-        case .standby: return 0.22
-        case .listeningWakeWord: return 0.42
-        case .listeningCommand: return 0.62
-        case .thinking: return 0.54
-        case .speaking: return 0.52
+        case .listeningCommand, .speaking:
+            return Color(red: 0.48, green: 0.78, blue: 0.98).opacity(0.42)
+        default:
+            return Color(red: 0.64, green: 0.81, blue: 0.92).opacity(0.28)
         }
     }
 
     var body: some View {
         Button(action: onTap) {
             ZStack {
-                // Halo volumétrico reativo ao volume real do microfone
+                // Halo suave azul-gelo atrás do orb
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [midColor.opacity(auraOpacity), Color.clear],
+                            colors: [Color(red: 0.66, green: 0.86, blue: 1.0).opacity(0.40), Color.clear],
                             center: .center,
-                            startRadius: 24,
-                            endRadius: 135
+                            startRadius: 30,
+                            endRadius: 140
                         )
                     )
-                    .frame(width: 260 + CGFloat(audioLevel) * 60, height: 260 + CGFloat(audioLevel) * 60)
-                    .blur(radius: 26)
-                    .animation(.easeOut(duration: 0.12), value: audioLevel)
+                    .frame(width: 264, height: 264)
+                    .blur(radius: 18)
 
-                // Anel fino sutil
-                Circle()
-                    .stroke(Color.white.opacity(state == .listeningCommand ? 0.28 : 0.10), lineWidth: 1)
-                    .frame(width: breathe ? 214 : 196, height: breathe ? 214 : 196)
-                    .animation(.easeInOut(duration: 2.8).repeatForever(autoreverses: true), value: breathe)
-
-                // Esfera principal luminosa (sem ícones, puro vidro/luz)
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [coreHighlight, midColor, deepColor],
-                            center: UnitPoint(x: 0.34, y: 0.30),
-                            startRadius: 6,
-                            endRadius: 105
-                        )
+                // Esfera principal com dobras sedosas azul-gelo e branco pérola
+                ZStack {
+                    RadialGradient(
+                        colors: [
+                            Color.white,
+                            Color(red: 0.91, green: 0.96, blue: 1.0),
+                            Color(red: 0.80, green: 0.91, blue: 0.99),
+                            Color(red: 0.73, green: 0.87, blue: 0.97)
+                        ],
+                        center: UnitPoint(x: 0.34, y: 0.26),
+                        startRadius: 10,
+                        endRadius: 145
                     )
-                    .frame(width: 176, height: 176)
-                    .scaleEffect(breathe ? 1.03 : 0.98)
-                    .scaleEffect(1.0 + CGFloat(audioLevel) * 0.08)
-                    .shadow(color: midColor.opacity(0.45), radius: 36)
-                    .animation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true), value: breathe)
-                    .animation(.easeOut(duration: 0.1), value: audioLevel)
+
+                    AngularGradient(
+                        colors: [
+                            Color.white.opacity(0.92),
+                            Color(red: 0.77, green: 0.91, blue: 1.0).opacity(0.65),
+                            Color(red: 0.58, green: 0.74, blue: 0.85).opacity(0.38),
+                            Color(red: 0.94, green: 0.98, blue: 1.0).opacity(0.90),
+                            Color.white.opacity(0.92)
+                        ],
+                        center: .center
+                    )
+                    .blur(radius: 18)
+                    .rotationEffect(.degrees(drift ? 42 : 0))
+                    .scaleEffect(drift ? 1.12 : 1.0)
+                    .animation(
+                        .easeInOut(duration: state == .speaking ? 3.8 : 9.0).repeatForever(autoreverses: true),
+                        value: drift
+                    )
+
+                    Ellipse()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    Color(red: 0.61, green: 0.78, blue: 0.89).opacity(0.46),
+                                    Color.clear
+                                ],
+                                center: .center,
+                                startRadius: 8,
+                                endRadius: 95
+                            )
+                        )
+                        .frame(width: 190, height: 150)
+                        .offset(x: drift ? 22 : -10, y: drift ? 28 : 8)
+                        .blur(radius: 16)
+                        .animation(.easeInOut(duration: 7.5).repeatForever(autoreverses: true), value: drift)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.95), Color.clear],
+                                center: UnitPoint(x: 0.35, y: 0.30),
+                                startRadius: 4,
+                                endRadius: 90
+                            )
+                        )
+                        .offset(x: drift ? -10 : 8, y: drift ? 8 : -8)
+                        .blur(radius: 10)
+                        .animation(.easeInOut(duration: 6.5).repeatForever(autoreverses: true), value: drift)
+                }
+                .frame(width: 228, height: 228)
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.85), lineWidth: 1)
+                )
+                .scaleEffect(1.0 + CGFloat(audioLevel) * 0.08)
+                .shadow(color: shadowColor, radius: 28, y: 14)
+                .animation(.easeOut(duration: 0.12), value: audioLevel)
             }
         }
         .buttonStyle(.plain)
-        .onAppear { breathe = true }
+        .onAppear { drift = true }
     }
 }

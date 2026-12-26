@@ -6,165 +6,178 @@ struct ContentView: View {
     @State private var showKeyboard = false
     @State private var textInput = ""
 
-    private var whisperText: String {
+    private var statusText: String {
         if coordinator.liveClient.isConnected {
             let caption = coordinator.liveClient.liveCaption.trimmingCharacters(in: .whitespacesAndNewlines)
             if !caption.isEmpty { return caption }
-            return coordinator.state == .speaking ? "" : "ouvindo..."
+            return coordinator.state == .speaking ? "Falando..." : "Ouvindo..."
         }
         return coordinator.statusBanner
     }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.white.ignoresSafeArea()
 
             VStack {
-                // Topo ultra-minimalista
-                HStack {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(coordinator.isHubRunning ? Color.white : Color.white.opacity(0.25))
-                            .frame(width: 6, height: 6)
-                            .shadow(color: coordinator.isHubRunning ? .white.opacity(0.75) : .clear, radius: 6)
+                // Topo idêntico à referência
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Me pergunte qualquer coisa...")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.07, green: 0.09, blue: 0.15))
 
-                        Text("aura")
-                            .font(.system(size: 12, weight: .medium))
-                            .tracking(3.0)
-                            .foregroundStyle(Color.white.opacity(0.48))
+                        Text(coordinator.audioManager.isBluetoothConnected
+                             ? "May · \(coordinator.audioManager.connectedDeviceName)"
+                             : "May")
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(Color(red: 0.56, green: 0.56, blue: 0.58))
                     }
 
                     Spacer()
 
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.38))
-                            .frame(width: 36, height: 36)
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 8)
+                    HStack(spacing: 4) {
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(Color(red: 0.56, green: 0.56, blue: 0.58))
+                                .frame(width: 36, height: 36)
+                        }
 
-                Spacer()
-
-                // Centro: somente o Orb + sussurro discreto
-                VStack(spacing: 34) {
-                    VoiceOrbView(
-                        state: coordinator.state,
-                        audioLevel: coordinator.activeAudioLevel
-                    ) {
-                        showKeyboard = false
-                        coordinator.toggleLiveConversation()
-                    }
-
-                    VStack(spacing: 6) {
-                        Text(whisperText)
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.72))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(3)
-                            .padding(.horizontal, 32)
-
-                        if !coordinator.statusSubnote.isEmpty {
-                            Text(coordinator.statusSubnote.lowercased())
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.white.opacity(0.34))
-                        } else if coordinator.audioManager.isBluetoothConnected {
-                            Text(coordinator.audioManager.connectedDeviceName.lowercased())
-                                .font(.system(size: 11))
-                                .tracking(1.2)
-                                .foregroundStyle(Color.white.opacity(0.30))
+                        Button {
+                            showKeyboard = false
+                            coordinator.stopLiveConversation()
+                            coordinator.ambientEngine.stop()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Color(red: 0.56, green: 0.56, blue: 0.58))
+                                .frame(width: 36, height: 36)
                         }
                     }
-                    .frame(minHeight: 54)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+
+                Spacer()
+
+                // Centro: Orb sedoso azul-gelo
+                VoiceOrbView(
+                    state: coordinator.state,
+                    audioLevel: coordinator.activeAudioLevel
+                ) {
+                    showKeyboard = false
+                    coordinator.toggleLiveConversation()
                 }
 
                 Spacer()
 
-                // Rodapé minimalista: pílulas de som ambiente / timers ativos + teclado opcional
+                // Pílulas minimalistas de som ambiente e timers (só quando ativos)
+                if coordinator.ambientEngine.currentSound != nil || !coordinator.timerManager.activeTimers.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if let ambientText = coordinator.ambientEngine.formattedPillText {
+                                HStack(spacing: 6) {
+                                    Text(ambientText)
+                                        .font(.system(size: 12).monospacedDigit())
+                                        .foregroundStyle(Color(red: 0.23, green: 0.23, blue: 0.24))
+                                    Button {
+                                        coordinator.ambientEngine.stop()
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0.56, green: 0.56, blue: 0.58))
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color(red: 0.95, green: 0.95, blue: 0.97), in: Capsule())
+                            }
+
+                            ForEach(coordinator.timerManager.activeTimers) { timer in
+                                HStack(spacing: 6) {
+                                    Text("\(timer.formattedRemaining) · \(timer.label)")
+                                        .font(.system(size: 12).monospacedDigit())
+                                        .foregroundStyle(Color(red: 0.23, green: 0.23, blue: 0.24))
+                                    Button {
+                                        coordinator.timerManager.cancelTimer(id: timer.id)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0.56, green: 0.56, blue: 0.58))
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color(red: 0.95, green: 0.95, blue: 0.97), in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                    .padding(.bottom, 8)
+                }
+
+                // Rodapé: botão mic à esquerda, status centralizado, botão TI à direita
                 if showKeyboard {
                     HStack(spacing: 8) {
-                        TextField("escreva para a Aura...", text: $textInput)
+                        TextField("Escreva para a May...", text: $textInput)
                             .textFieldStyle(.plain)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color(red: 0.11, green: 0.11, blue: 0.12))
                             .font(.system(size: 15))
                             .onSubmit { sendText() }
 
                         Button(action: sendText) {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(.black)
-                                .frame(width: 32, height: 32)
-                                .background(Color.white, in: Circle())
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color(red: 0.11, green: 0.11, blue: 0.12), in: Circle())
                         }
                     }
-                    .padding(.leading, 16)
+                    .padding(.leading, 18)
                     .padding(.trailing, 6)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                    .background(Color(red: 0.95, green: 0.95, blue: 0.97), in: Capsule())
                     .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 16)
                 } else {
-                    HStack {
-                        if coordinator.ambientEngine.currentSound != nil || !coordinator.timerManager.activeTimers.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    if let ambientText = coordinator.ambientEngine.formattedPillText {
-                                        HStack(spacing: 6) {
-                                            Text(ambientText)
-                                                .font(.system(size: 12).monospacedDigit())
-                                                .foregroundStyle(Color.white.opacity(0.84))
-                                            Button {
-                                                coordinator.ambientEngine.stop()
-                                            } label: {
-                                                Image(systemName: "xmark")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(Color.white.opacity(0.45))
-                                            }
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(Color.white.opacity(0.07), in: Capsule())
-                                    }
-
-                                    ForEach(coordinator.timerManager.activeTimers) { timer in
-                                        HStack(spacing: 6) {
-                                            Text("\(timer.formattedRemaining) · \(timer.label)")
-                                                .font(.system(size: 12).monospacedDigit())
-                                                .foregroundStyle(Color.white.opacity(0.84))
-                                            Button {
-                                                coordinator.timerManager.cancelTimer(id: timer.id)
-                                            } label: {
-                                                Image(systemName: "xmark")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(Color.white.opacity(0.45))
-                                            }
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(Color.white.opacity(0.07), in: Capsule())
-                                    }
-                                }
-                            }
-                        } else {
-                            Spacer()
+                    HStack(spacing: 12) {
+                        Button {
+                            coordinator.toggleLiveConversation()
+                        } label: {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(coordinator.isHubRunning ? Color.white : Color(red: 0.28, green: 0.28, blue: 0.29))
+                                .frame(width: 48, height: 48)
+                                .background(
+                                    coordinator.isHubRunning
+                                        ? Color(red: 0.11, green: 0.11, blue: 0.12)
+                                        : Color(red: 0.95, green: 0.95, blue: 0.97),
+                                    in: Circle()
+                                )
                         }
+
+                        Text(statusText)
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(Color(red: 0.11, green: 0.11, blue: 0.12))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity)
 
                         Button {
                             showKeyboard = true
                         } label: {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 15))
-                                .foregroundStyle(Color.white.opacity(0.32))
-                                .frame(width: 36, height: 36)
+                            Text("TI")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Color(red: 0.28, green: 0.28, blue: 0.29))
+                                .frame(width: 48, height: 48)
+                                .background(Color(red: 0.95, green: 0.95, blue: 0.97), in: Circle())
                         }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 16)
                 }
             }
         }

@@ -51,6 +51,8 @@
     setProvider: document.getElementById("setProvider"),
     setModel: document.getElementById("setModel"),
     setApiKey: document.getElementById("setApiKey"),
+    testAiBtn: document.getElementById("testAiBtn"),
+    aiTestStatus: document.getElementById("aiTestStatus"),
     setWakeWords: document.getElementById("setWakeWords"),
     setCity: document.getElementById("setCity"),
     setContinuous: document.getElementById("setContinuous"),
@@ -886,6 +888,32 @@ SEMPRE responda em JSON válido:
 
   els.openSettingsBtn.onclick = openSettings;
   els.closeSettingsBtn.onclick = closeSettings;
+
+  els.testAiBtn.onclick = async () => {
+    settings.provider = els.setProvider.value;
+    settings.model = els.setModel.value.trim() || (settings.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
+    settings.apiKey = els.setApiKey.value.trim();
+    saveSettings();
+
+    if (!settings.apiKey) {
+      els.aiTestStatus.textContent = "Cole sua chave do Google AI Studio primeiro.";
+      els.aiTestStatus.style.color = "var(--accent)";
+      return;
+    }
+
+    els.aiTestStatus.textContent = "Testando conexão com a IA...";
+    els.aiTestStatus.style.color = "var(--muted)";
+    try {
+      const raw = await callAI("Diga apenas: Gemini conectado com sucesso na sua JBL Go 2!");
+      const res = await interpretAndRun(raw);
+      els.aiTestStatus.textContent = `✓ Conectado! Resposta: "${res.reply}"`;
+      els.aiTestStatus.style.color = "var(--green)";
+    } catch (err) {
+      els.aiTestStatus.textContent = `✕ Erro: ${err.message}`;
+      els.aiTestStatus.style.color = "var(--red)";
+    }
+  };
+
   els.syncHaBtn.onclick = () => {
     settings.haUrl = els.setHaUrl.value.trim();
     settings.haToken = els.setHaToken.value.trim();

@@ -1,17 +1,6 @@
-const CACHE_NAME = "may-hub-v7";
-const ASSETS = [
-  "./",
-  "./index.html",
-  "./styles.css",
-  "./memory.js",
-  "./ambient.js",
-  "./app.js",
-  "./manifest.json",
-  "./icon.svg"
-];
+const CACHE_NAME = "may-hub-v8";
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));
+self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
@@ -29,8 +18,9 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
+  // Network-first com cache-bypass para evitar mistura de HTML novo com CSS antigo no Safari iOS
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-cache" })
       .then((response) => {
         const clone = response.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));

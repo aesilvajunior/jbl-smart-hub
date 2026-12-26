@@ -3,73 +3,68 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#090b12" />
+  <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="JBL Hub" />
+  <meta name="apple-mobile-web-app-title" content="Aura" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="./styles.css" />
-  <title>JBL Smart Hub</title>
+  <title>Aura</title>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="top-bar">
-      <div class="brand">
-        <span id="statusDot" class="status-dot"></span>
-        <div class="brand-text">
-          <h1>JBL Smart Hub</h1>
-          <p id="audioHint">Pareie sua JBL Go 2 no Bluetooth do iPhone</p>
-        </div>
+  <div class="canvas">
+    <header class="top-chrome">
+      <div class="wordmark">
+        <span id="statusDot" class="dot"></span>
+        <span>aura</span>
       </div>
-      <button id="openSettingsBtn" class="icon-btn" aria-label="Ajustes">⚙️</button>
+      <button id="openSettingsBtn" class="ghost-btn" aria-label="Ajustes">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <circle cx="5" cy="12" r="1.5" fill="currentColor"/>
+          <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+          <circle cx="19" cy="12" r="1.5" fill="currentColor"/>
+        </svg>
+      </button>
     </header>
 
-    <div id="timersStrip" class="strip"></div>
-
-    <section class="orb-stage">
-      <button id="voiceOrb" class="orb-wrap" data-state="standby" aria-label="Ativar voz">
-        <span class="orb-halo"></span>
+    <main class="center-stage">
+      <button id="voiceOrb" class="orb-button" data-state="standby" aria-label="Falar com Aura">
+        <span class="orb-aura"></span>
         <span class="orb-ring"></span>
-        <span id="orbIcon" class="orb-core">🎙️</span>
+        <span class="orb-sphere"></span>
       </button>
 
-      <div>
-        <div id="statusBanner" class="status-banner">Toque em Ativar Hub para conectar sua JBL Go 2</div>
-        <div id="liveTranscript" class="live-transcript"></div>
-      </div>
-
-      <div class="controls-row">
-        <button id="toggleHubBtn" class="pill-btn primary">⚡ Ativar Hub</button>
-        <button id="speakNowBtn" class="pill-btn secondary">🎙️ Falar Agora</button>
-        <button id="testAudioBtn" class="pill-btn secondary">🔊 Testar JBL</button>
-      </div>
-    </section>
-
-    <div id="devicesStrip" class="strip"></div>
-
-    <main id="feed" class="feed">
-      <div class="empty-hint">
-        <strong>Dica para iPhone + JBL Go 2:</strong><br/>
-        1. Pareie sua JBL Go 2 nos Ajustes do iPhone.<br/>
-        2. No Safari, toque em <strong>Compartilhar → Adicionar à Tela de Início</strong>.<br/>
-        3. Toque em <strong>Ativar Hub</strong> e diga <em>“Ei JBL, que horas são?”</em> ou <em>“Timer de 2 minutos”</em>!
+      <div class="whisper-area">
+        <div id="whisperMain" class="whisper-main">toque para falar</div>
+        <div id="whisperSub" class="whisper-sub"></div>
       </div>
     </main>
 
-    <form id="textForm" class="input-bar">
-      <input id="textInput" type="text" placeholder="Digite um comando para testar..." autocomplete="off" />
-      <button type="submit" class="send-btn" aria-label="Enviar">↑</button>
-    </form>
+    <footer class="bottom-chrome">
+      <div id="timersStrip" class="timers-minimal"></div>
+      <button id="toggleKeyboardBtn" class="ghost-btn" aria-label="Digitar comando">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="6" width="18" height="12" rx="2.5"/>
+          <path d="M7 10h.01M11 10h.01M15 10h.01M17 10h.01M8 14h8"/>
+        </svg>
+      </button>
+    </footer>
   </div>
 
-  <!-- Settings Modal -->
+  <!-- Optional minimalist text input drawer -->
+  <form id="textForm" class="command-drawer">
+    <input id="textInput" type="text" placeholder="digite um comando..." autocomplete="off" />
+    <button type="submit" class="drawer-send" aria-label="Enviar">↑</button>
+  </form>
+
+  <!-- Minimal Settings Sheet -->
   <div id="settingsModal" class="modal-backdrop">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2>Ajustes</h2>
-        <button id="closeSettingsBtn" class="pill-btn primary">Concluir</button>
+        <h2>aura · ajustes</h2>
+        <button id="closeSettingsBtn" class="pill-btn solid">concluir</button>
       </div>
 
       <div class="field-group">
@@ -77,7 +72,7 @@
         <label>
           Provedor
           <select id="setProvider">
-            <option value="gemini">Google Gemini (camada gratuita)</option>
+            <option value="gemini">Google Gemini</option>
             <option value="openai">OpenAI (GPT)</option>
           </select>
         </label>
@@ -87,61 +82,66 @@
         </label>
         <label>
           Chave da API (salva apenas neste iPhone)
-          <input id="setApiKey" type="password" placeholder="Cole sua API Key (AIza...) aqui" />
+          <input id="setApiKey" type="password" placeholder="AIza..." />
         </label>
-        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
-          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="pill-btn secondary" style="text-decoration:none;">🔑 Gerar chave no AI Studio</a>
-          <button id="testAiBtn" type="button" class="pill-btn secondary">✨ Testar Gemini</button>
+        <div class="action-row">
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="pill-btn">Gerar chave AI Studio</a>
+          <button id="testAiBtn" type="button" class="pill-btn">Testar Gemini</button>
+          <button id="testAudioBtn" type="button" class="pill-btn">Testar som JBL</button>
         </div>
-        <div id="aiTestStatus" style="font-size: 12px; color: var(--muted);"></div>
+        <div id="aiTestStatus" class="status-note"></div>
       </div>
 
       <div class="field-group">
-        <h3>Voz e JBL Go 2</h3>
+        <h3>Voz &amp; Tela</h3>
         <label>
-          Palavras de ativação (separadas por vírgula)
-          <input id="setWakeWords" type="text" placeholder="ei jbl, ok jbl, jarvis, alexa" />
+          Palavras de ativação
+          <input id="setWakeWords" type="text" placeholder="aura, ei jbl, jarvis" />
         </label>
         <label>
-          Cidade padrão para clima
+          Cidade padrão (clima)
           <input id="setCity" type="text" placeholder="São Paulo" />
         </label>
         <div class="toggle-row">
-          <span>Escuta contínua (palavra de ativação)</span>
+          <span>Escuta contínua</span>
           <input id="setContinuous" type="checkbox" />
         </div>
         <div class="toggle-row">
-          <span>Manter tela ligada (modo Echo Show)</span>
+          <span>Manter tela ligada</span>
           <input id="setWakeLock" type="checkbox" />
         </div>
       </div>
 
       <div class="field-group">
-        <h3>Home Assistant (Casa Inteligente)</h3>
+        <h3>Home Assistant</h3>
         <label>
-          URL do Home Assistant
+          URL
           <input id="setHaUrl" type="url" placeholder="http://homeassistant.local:8123" />
         </label>
         <label>
           Long-Lived Access Token
-          <input id="setHaToken" type="password" placeholder="Token de longa duração" />
+          <input id="setHaToken" type="password" placeholder="Token" />
         </label>
-        <button id="syncHaBtn" type="button" class="pill-btn secondary">🔄 Sincronizar Dispositivos</button>
-        <div id="haStatus" style="font-size: 12px; color: var(--muted);"></div>
+        <div class="action-row">
+          <button id="syncHaBtn" type="button" class="pill-btn">Sincronizar dispositivos</button>
+        </div>
+        <div id="haStatus" class="status-note"></div>
       </div>
 
       <div class="field-group">
-        <h3>Webhooks Locais (Tuya / ESPHome / MQTT)</h3>
+        <h3>Webhooks Locais</h3>
         <div id="webhooksList"></div>
         <label>
-          Nome da automação
-          <input id="newHookName" type="text" placeholder="Ex: Ligar Abajur" />
+          Nome
+          <input id="newHookName" type="text" placeholder="Ex: Luz da Sala" />
         </label>
         <label>
           URL HTTP
           <input id="newHookUrl" type="url" placeholder="http://192.168.1.50/toggle" />
         </label>
-        <button id="addHookBtn" type="button" class="pill-btn secondary">+ Adicionar Webhook</button>
+        <div class="action-row">
+          <button id="addHookBtn" type="button" class="pill-btn">Adicionar webhook</button>
+        </div>
       </div>
     </div>
   </div>

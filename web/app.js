@@ -7,9 +7,9 @@
     provider: "gemini",
     model: "gemini-2.5-flash",
     apiKey: "",
-    wakeWordsRaw: "ei jbl, ok jbl, jarvis, alexa",
+    wakeWordsRaw: "aura, ei jbl, ok jbl, jarvis",
     city: "São Paulo",
-    continuous: !isIOS, // No Safari iOS, toque para falar é mais confiável; pode ativar nos Ajustes
+    continuous: !isIOS,
     wakeLock: true,
     haUrl: "",
     haToken: "",
@@ -32,17 +32,11 @@
 
   const els = {
     statusDot: document.getElementById("statusDot"),
-    audioHint: document.getElementById("audioHint"),
     voiceOrb: document.getElementById("voiceOrb"),
-    orbIcon: document.getElementById("orbIcon"),
-    statusBanner: document.getElementById("statusBanner"),
-    liveTranscript: document.getElementById("liveTranscript"),
-    toggleHubBtn: document.getElementById("toggleHubBtn"),
-    speakNowBtn: document.getElementById("speakNowBtn"),
-    testAudioBtn: document.getElementById("testAudioBtn"),
+    whisperMain: document.getElementById("whisperMain"),
+    whisperSub: document.getElementById("whisperSub"),
     timersStrip: document.getElementById("timersStrip"),
-    devicesStrip: document.getElementById("devicesStrip"),
-    feed: document.getElementById("feed"),
+    toggleKeyboardBtn: document.getElementById("toggleKeyboardBtn"),
     textForm: document.getElementById("textForm"),
     textInput: document.getElementById("textInput"),
     openSettingsBtn: document.getElementById("openSettingsBtn"),
@@ -52,6 +46,7 @@
     setModel: document.getElementById("setModel"),
     setApiKey: document.getElementById("setApiKey"),
     testAiBtn: document.getElementById("testAiBtn"),
+    testAudioBtn: document.getElementById("testAudioBtn"),
     aiTestStatus: document.getElementById("aiTestStatus"),
     setWakeWords: document.getElementById("setWakeWords"),
     setCity: document.getElementById("setCity"),
@@ -95,7 +90,7 @@
       .trim();
   }
 
-  // MARK: - iOS Safari Audio & SpeechSynthesis Synchronous Unlock
+  // MARK: - iOS Safari Audio & TTS Unlock
 
   function ensureAudioContext() {
     if (!audioCtx) {
@@ -117,9 +112,7 @@
         u.rate = 10;
         window.speechSynthesis.speak(u);
         ttsUnlocked = true;
-      } catch {
-        // Ignora
-      }
+      } catch {}
     }
   }
 
@@ -128,9 +121,9 @@
     if (!audioCtx) return;
 
     const sequences = {
-      wake: [[587.33, 0.09], [880.0, 0.14]],
-      accepted: [[880.0, 0.08], [659.25, 0.11]],
-      error: [[329.63, 0.12], [246.94, 0.16]],
+      wake: [[587.33, 0.08], [880.0, 0.13]],
+      accepted: [[880.0, 0.07], [659.25, 0.10]],
+      error: [[329.63, 0.11], [246.94, 0.15]],
       alarm: [
         [880.0, 0.14], [0, 0.07],
         [880.0, 0.14], [0, 0.07],
@@ -150,7 +143,7 @@
         osc.type = "sine";
         osc.frequency.setValueAtTime(freq, time);
         gain.gain.setValueAtTime(0.0001, time);
-        gain.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.38 : 0.22, time + 0.02);
+        gain.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.36 : 0.18, time + 0.02);
         gain.gain.exponentialRampToValueAtTime(0.0001, time + dur);
         osc.connect(gain);
         gain.connect(audioCtx.destination);
@@ -161,7 +154,7 @@
     }
   }
 
-  // MARK: - Screen Wake Lock
+  // MARK: - Wake Lock
 
   async function updateWakeLock() {
     try {
@@ -174,9 +167,7 @@
         await wakeLockSentinel.release();
         wakeLockSentinel = null;
       }
-    } catch {
-      // Ignora
-    }
+    } catch {}
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -185,50 +176,14 @@
     }
   });
 
-  // MARK: - UI State
+  // MARK: - Minimal UI State
 
-  function setState(newState, bannerText) {
+  function setState(newState, mainText, subText = "") {
     state = newState;
     els.voiceOrb.dataset.state = newState;
-    const icons = {
-      standby: "🎙️",
-      wake: "〰️",
-      listening: "🗣️",
-      thinking: "✨",
-      speaking: "🔊"
-    };
-    els.orbIcon.textContent = icons[newState] || "🎙️";
-    if (bannerText) els.statusBanner.textContent = bannerText;
-
-    els.statusDot.classList.toggle("active", hubRunning);
-    els.toggleHubBtn.textContent = hubRunning ? "⏸️ Pausar Hub" : "⚡ Ativar Hub";
-    els.toggleHubBtn.className = hubRunning ? "pill-btn danger" : "pill-btn primary";
-    els.audioHint.textContent = hubRunning
-      ? "Hub ativo • Áudio roteado para sua JBL Go 2"
-      : "Pareie sua JBL Go 2 no Bluetooth do iPhone";
-  }
-
-  function appendMessage(role, text, toolSummary = "") {
-    const empty = els.feed.querySelector(".empty-hint");
-    if (empty) empty.remove();
-
-    const wrap = document.createElement("div");
-    wrap.className = `msg ${role}`;
-
-    const bubble = document.createElement("div");
-    bubble.className = "msg-bubble";
-    bubble.textContent = text;
-    wrap.appendChild(bubble);
-
-    if (toolSummary) {
-      const tool = document.createElement("div");
-      tool.className = "msg-tool";
-      tool.textContent = toolSummary;
-      wrap.appendChild(tool);
-    }
-
-    els.feed.appendChild(wrap);
-    els.feed.scrollTop = els.feed.scrollHeight;
+    els.statusDot.classList.toggle("active", hubRunning || newState !== "standby");
+    if (mainText !== undefined) els.whisperMain.textContent = mainText;
+    if (subText !== undefined) els.whisperSub.textContent = subText;
   }
 
   // MARK: - Speech Recognition (iOS Safari Safe)
@@ -255,28 +210,26 @@
     stopRecognition(false);
 
     if (!SpeechRecognition) {
-      setState("standby", "Este navegador não suporta reconhecimento de voz. Use o campo de texto abaixo.");
+      setState("standby", "voz indisponível neste navegador", "use o ícone de teclado abaixo");
       return;
     }
 
     isCapturingCommand = captureMode;
     commandBuffer = "";
-    els.liveTranscript.textContent = "";
 
     const rec = new SpeechRecognition();
     rec.lang = "pt-BR";
     rec.interimResults = true;
-    // No iOS Safari, continuous=false no modo comando é muito mais estável
     rec.continuous = captureMode ? !isIOS : true;
     rec.maxAlternatives = 1;
     recognition = rec;
 
     if (captureMode) {
-      setState("listening", "Ouvindo... pode falar agora!");
+      setState("listening", "ouvindo...", "");
       scheduleSilenceFinish(6500);
     } else {
-      const firstWake = getWakeWords()[0] || "ei jbl";
-      setState("wake", `Diga “${firstWake}” ou toque no orbe`);
+      const firstWake = getWakeWords()[0] || "aura";
+      setState("wake", `diga “${firstWake}”`, "ou toque no orb");
     }
 
     rec.onresult = (event) => {
@@ -296,36 +249,31 @@
             const remainder = norm.slice(idx + wake.length).trim();
             isCapturingCommand = true;
             commandBuffer = remainder;
-            els.liveTranscript.textContent = remainder ? `“${remainder}”` : "Pode falar...";
-            setState("listening", "Ouvindo você...");
+            setState("listening", remainder ? `“${remainder}”` : "ouvindo...", "");
             scheduleSilenceFinish(remainder ? 2000 : 4500);
             return;
           }
         }
       } else {
         commandBuffer = cleaned;
-        els.liveTranscript.textContent = `“${cleaned}”`;
+        els.whisperMain.textContent = `“${cleaned}”`;
         const lastResult = event.results[event.results.length - 1];
-        if (lastResult && lastResult.isFinal) {
-          scheduleSilenceFinish(700);
-        } else {
-          scheduleSilenceFinish(2000);
-        }
+        scheduleSilenceFinish(lastResult && lastResult.isFinal ? 700 : 1900);
       }
     };
 
     rec.onerror = (e) => {
-      const errCode = e.error || "desconhecido";
+      const errCode = e.error || "";
       if (errCode === "not-allowed" || errCode === "service-not-allowed") {
         hubRunning = false;
         stopRecognition(false);
-        setState("standby", "Microfone bloqueado pelo Safari. Em Ajustes > Safari > Microfone, permita o acesso (ou abra no Safari em vez da Tela de Início).");
+        setState("standby", "microfone bloqueado no Safari", "ajuste em privacidade");
       } else if (errCode === "no-speech") {
         if (isCapturingCommand) {
-          setState("standby", "Não ouvi nada. Toque no orbe ou em Falar Agora e fale perto do microfone.");
+          setState("standby", "toque para falar", "");
         }
-      } else if (errCode !== "aborted") {
-        setState("standby", `Erro de voz (${errCode}). Toque em Falar Agora ou digite abaixo.`);
+      } else if (errCode && errCode !== "aborted") {
+        setState("standby", "toque para falar", errCode);
       }
     };
 
@@ -335,7 +283,7 @@
         finishCommandCapture();
       } else if (isCapturingCommand) {
         isCapturingCommand = false;
-        setState("standby", "Nenhum comando captado. Toque no orbe ou em Falar Agora.");
+        resumeIdle();
       } else if (hubRunning && settings.continuous && state !== "thinking" && state !== "speaking") {
         setTimeout(() => {
           if (hubRunning && state !== "thinking" && state !== "speaking") {
@@ -343,23 +291,20 @@
           }
         }, 500);
       } else if (!hubRunning) {
-        setState("standby", "Hub pausado");
+        setState("standby", "toque para falar", "");
       }
     };
 
     try {
-      // Chamada SÍNCRONA dentro do clique para respeitar a política de gesto do iOS Safari!
       rec.start();
-    } catch (err) {
-      setState("standby", `Não foi possível iniciar o microfone: ${err.message}`);
+    } catch {
+      setState("standby", "toque para falar", "");
     }
   }
 
   function scheduleSilenceFinish(ms) {
     clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => {
-      finishCommandCapture();
-    }, ms);
+    silenceTimer = setTimeout(() => finishCommandCapture(), ms);
   }
 
   function finishCommandCapture() {
@@ -367,7 +312,6 @@
     const text = commandBuffer.trim();
     isCapturingCommand = false;
     stopRecognition(true);
-    els.liveTranscript.textContent = "";
 
     if (!text) {
       playChime("error");
@@ -378,12 +322,12 @@
   }
 
   function startCommandCapture() {
-    // 100% síncrono no toque do usuário (crucial no iPhone!)
     unlockIOSAudioSync();
     window.speechSynthesis?.cancel();
     if (!hubRunning) {
       hubRunning = true;
       updateWakeLock();
+      if (settings.haUrl && settings.haToken) syncHomeAssistant();
     }
     startRecognition(true);
   }
@@ -391,24 +335,23 @@
   function interruptAll() {
     window.speechSynthesis?.cancel();
     stopRecognition(false);
-    els.liveTranscript.textContent = "";
     resumeIdle();
   }
 
   function resumeIdle() {
     if (!hubRunning) {
-      setState("standby", "Hub pausado");
+      setState("standby", "toque para falar", "");
       return;
     }
     if (settings.continuous) {
       startRecognition(false);
     } else {
       stopRecognition(false);
-      setState("standby", "Pronto • Toque no orbe ou em Falar Agora");
+      setState("standby", "toque para falar", "");
     }
   }
 
-  // MARK: - Speech Synthesis (TTS) com atraso de rota Bluetooth no iOS
+  // MARK: - Speech Synthesis (TTS)
 
   function speak(text, onDone) {
     const clean = (text || "").replace(/[*#`]/g, "").trim();
@@ -418,9 +361,8 @@
     }
 
     stopRecognition(true);
-    setState("speaking", "Respondendo na JBL Go 2...");
+    setState("speaking", clean, "");
 
-    // Aguarda 350ms no iOS para o Bluetooth voltar do microfone (HFP) para o alto-falante (A2DP)
     const delay = isIOS ? 350 : 50;
     setTimeout(() => {
       window.speechSynthesis.cancel();
@@ -454,14 +396,12 @@
 
   function addTimer(seconds, label) {
     const secs = Math.max(1, Math.round(seconds));
-    const timer = {
+    activeTimers.push({
       id: Date.now() + Math.random(),
-      label: label || "Timer",
+      label: label || "timer",
       endAt: Date.now() + secs * 1000
-    };
-    activeTimers.push(timer);
+    });
     renderTimers();
-    return timer;
   }
 
   function cancelAllTimers() {
@@ -483,22 +423,15 @@
   function renderTimers() {
     els.timersStrip.innerHTML = "";
     for (const t of activeTimers) {
-      const pill = document.createElement("div");
-      pill.className = "timer-pill";
-      pill.innerHTML = `
-        <span>⏱️</span>
-        <div>
-          <div class="t-label"></div>
-          <div class="t-time">${formatRemaining(t.endAt - Date.now())}</div>
-        </div>
-        <button aria-label="Cancelar">✕</button>
-      `;
-      pill.querySelector(".t-label").textContent = t.label;
-      pill.querySelector("button").onclick = () => {
+      const chip = document.createElement("div");
+      chip.className = "timer-chip";
+      chip.innerHTML = `<span>${formatRemaining(t.endAt - Date.now())} · </span><button aria-label="Cancelar">×</button>`;
+      chip.querySelector("span").textContent = `${formatRemaining(t.endAt - Date.now())} · ${t.label}`;
+      chip.querySelector("button").onclick = () => {
         activeTimers = activeTimers.filter(x => x.id !== t.id);
         renderTimers();
       };
-      els.timersStrip.appendChild(pill);
+      els.timersStrip.appendChild(chip);
     }
   }
 
@@ -510,15 +443,14 @@
       activeTimers = activeTimers.filter(t => t.endAt > now);
       for (const t of expired) {
         playChime("alarm");
-        const msg = `Atenção! O timer ${t.label} terminou.`;
-        appendMessage("system", msg, "Alarme");
-        setTimeout(() => speak(msg, resumeIdle), 1700);
+        const msg = `O timer ${t.label} terminou.`;
+        setTimeout(() => speak(msg, resumeIdle), 1600);
       }
     }
     renderTimers();
   }, 1000);
 
-  // MARK: - Weather (Open-Meteo)
+  // MARK: - Weather
 
   async function fetchWeather(city) {
     const q = encodeURIComponent(city || settings.city || "São Paulo");
@@ -535,21 +467,21 @@
       0: "céu limpo", 1: "poucas nuvens", 2: "poucas nuvens", 3: "tempo nublado",
       45: "neblina", 48: "neblina", 51: "garoa", 53: "garoa", 55: "garoa",
       61: "chuva", 63: "chuva", 65: "chuva forte", 80: "pancadas de chuva",
-      81: "pancadas de chuva", 82: "pancadas de chuva", 95: "tempestade com trovoadas"
+      81: "pancadas de chuva", 82: "pancadas de chuva", 95: "tempestade"
     };
     const desc = codeMap[c.weather_code] || "tempo estável";
     return {
       city: place.name,
-      summary: `Em ${place.name} faz ${Math.round(c.temperature_2m)} graus, com sensação de ${Math.round(c.apparent_temperature)} graus e ${desc}.`
+      summary: `Em ${place.name} faz ${Math.round(c.temperature_2m)} graus, sensação de ${Math.round(c.apparent_temperature)}, ${desc}.`
     };
   }
 
-  // MARK: - Home Assistant & Webhooks
+  // MARK: - Home Assistant
 
   async function syncHomeAssistant() {
     const base = settings.haUrl.trim().replace(/\/+$/, "");
     if (!base || !settings.haToken.trim()) {
-      els.haStatus.textContent = "Configure URL e Token do Home Assistant.";
+      els.haStatus.textContent = "Configure URL e Token.";
       return;
     }
     els.haStatus.textContent = "Conectando...";
@@ -567,21 +499,16 @@
           domain: i.entity_id.split(".")[0],
           name: i.attributes?.friendly_name || i.entity_id,
           state: i.state
-        }))
-        .sort((a, b) => a.name.localeCompare(b.name));
-
+        }));
       els.haStatus.textContent = `${haDevices.length} dispositivos sincronizados.`;
-      renderDevices();
     } catch (err) {
-      els.haStatus.textContent = `Erro ao conectar (verifique CORS/HTTPS do HA): ${err.message}`;
+      els.haStatus.textContent = `Erro: ${err.message}`;
     }
   }
 
   async function callHomeAssistant(domain, service, entityId) {
     const base = settings.haUrl.trim().replace(/\/+$/, "");
-    if (!base || !settings.haToken.trim()) {
-      return "Home Assistant não configurado nos Ajustes.";
-    }
+    if (!base || !settings.haToken.trim()) return "Home Assistant não configurado.";
     try {
       const res = await fetch(`${base}/api/services/${domain}/${service}`, {
         method: "POST",
@@ -591,23 +518,10 @@
         },
         body: JSON.stringify(entityId ? { entity_id: entityId } : {})
       });
-      if (!res.ok) return `Home Assistant retornou erro ${res.status}.`;
-      syncHomeAssistant();
-      return `Comando ${service} enviado para ${entityId}.`;
+      if (!res.ok) return `Erro HTTP ${res.status}.`;
+      return `${entityId} atualizado`;
     } catch (err) {
-      return `Erro ao falar com Home Assistant: ${err.message}`;
-    }
-  }
-
-  function renderDevices() {
-    els.devicesStrip.innerHTML = "";
-    for (const d of haDevices.slice(0, 12)) {
-      const isOn = String(d.state).toLowerCase() === "on";
-      const btn = document.createElement("button");
-      btn.className = `device-chip ${isOn ? "on" : ""}`;
-      btn.textContent = `${isOn ? "💡" : "⚪"} ${d.name}`;
-      btn.onclick = () => callHomeAssistant(d.domain, isOn ? "turn_off" : "turn_on", d.id);
-      els.devicesStrip.appendChild(btn);
+      return `Erro HA: ${err.message}`;
     }
   }
 
@@ -646,28 +560,28 @@
 
     if (norm.includes("que horas") || norm === "horas" || norm.includes("horario atual")) {
       const now = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-      return { reply: `Agora são ${now}.`, tool: "Relógio local" };
+      return { reply: `Agora são ${now}.`, tool: "" };
     }
 
     if (norm.includes("cancelar timer") || norm.includes("cancela o timer") || norm.includes("parar timer")) {
       const n = cancelAllTimers();
-      return { reply: n > 0 ? `Pronto, cancelei ${n} timer.` : "Não há nenhum timer ativo.", tool: "Timers" };
+      return { reply: n > 0 ? `Cancelei ${n} timer.` : "Nenhum timer ativo.", tool: "" };
     }
 
     if (norm.includes("timer") || norm.includes("temporizador") || norm.includes("cronometro")) {
       const secs = extractSeconds(norm);
       if (secs) {
-        addTimer(secs, "Timer de voz");
-        return { reply: `Certo, iniciei um timer de ${formatSpokenDuration(secs)}.`, tool: `Timer: ${formatSpokenDuration(secs)}` };
+        addTimer(secs, "timer");
+        return { reply: `Timer de ${formatSpokenDuration(secs)} iniciado.`, tool: "" };
       }
     }
 
     if (!settings.apiKey.trim() && (norm.includes("clima") || norm.includes("tempo") || norm.includes("temperatura"))) {
       try {
         const w = await fetchWeather(settings.city);
-        return { reply: w.summary, tool: `Clima (${w.city})` };
+        return { reply: w.summary, tool: w.city };
       } catch {
-        return { reply: "Não consegui consultar o clima agora.", tool: "Erro no clima" };
+        return { reply: "Não consegui consultar o clima agora.", tool: "" };
       }
     }
 
@@ -678,13 +592,13 @@
     const nowStr = new Date().toLocaleString("pt-BR", { dateStyle: "full", timeStyle: "short" });
     const haList = haDevices.length
       ? haDevices.slice(0, 40).map(d => `- ${d.id} (${d.name}): ${d.state}`).join("\n")
-      : "Nenhum dispositivo Home Assistant carregado.";
+      : "Nenhum dispositivo Home Assistant.";
     const hookList = settings.webhooks.length
       ? settings.webhooks.map(h => `- ${h.name}`).join("\n")
       : "Nenhum webhook.";
 
-    return `Você é a assistente inteligente da JBL Go 2 (estilo Alexa/HomePod), respondendo em português do Brasil.
-Suas respostas serão faladas em voz alta: seja natural, simpática e curta (1 a 3 frases, sem markdown).
+    return `Você é Aura, uma assistente inteligente minimalista conectada à JBL Go 2, respondendo em português do Brasil.
+Suas respostas serão faladas em voz alta: seja natural, calma e concisa (1 a 2 frases curtas, sem markdown).
 Data e hora atual: ${nowStr}. Cidade padrão: ${settings.city}.
 
 Dispositivos Home Assistant:
@@ -766,19 +680,19 @@ SEMPRE responda em JSON válido:
 
     if (action === "set_timer") {
       const secs = Number(p.seconds) || 60;
-      addTimer(secs, p.label || "Timer");
-      return { reply, tool: `Timer: ${formatSpokenDuration(secs)}` };
+      addTimer(secs, p.label || "timer");
+      return { reply, tool: "" };
     }
     if (action === "cancel_timers") {
-      const n = cancelAllTimers();
-      return { reply, tool: `${n} timer(s) cancelado(s)` };
+      cancelAllTimers();
+      return { reply, tool: "" };
     }
     if (action === "get_weather") {
       try {
         const w = await fetchWeather(p.city || settings.city);
-        return { reply: w.summary, tool: `Clima: ${w.city}` };
+        return { reply: w.summary, tool: w.city };
       } catch {
-        return { reply: "Não consegui consultar a previsão do tempo.", tool: "Clima erro" };
+        return { reply: "Não consegui consultar o clima.", tool: "" };
       }
     }
     if (action === "home_assistant") {
@@ -787,16 +701,16 @@ SEMPRE responda em JSON válido:
     }
     if (action === "run_shortcut" && p.name) {
       window.location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(p.name)}`;
-      return { reply, tool: `Atalho: ${p.name}` };
+      return { reply, tool: p.name };
     }
     if (action === "trigger_webhook" && p.name) {
       const hook = settings.webhooks.find(h => normalize(h.name).includes(normalize(p.name)));
-      if (!hook) return { reply: `Não encontrei o webhook ${p.name}.`, tool: "Webhook não encontrado" };
+      if (!hook) return { reply: `Webhook ${p.name} não encontrado.`, tool: "" };
       try {
         await fetch(hook.url, { method: "POST", mode: "no-cors" });
-        return { reply, tool: `Webhook: ${hook.name}` };
-      } catch (err) {
-        return { reply: `Falha ao acionar ${hook.name}.`, tool: err.message };
+        return { reply, tool: hook.name };
+      } catch {
+        return { reply: `Falha ao acionar ${hook.name}.`, tool: "" };
       }
     }
     return { reply, tool: "" };
@@ -804,15 +718,14 @@ SEMPRE responda em JSON válido:
 
   async function handleCommand(text) {
     playChime("accepted");
-    appendMessage("user", text);
-    setState("thinking", "Pensando...");
+    setState("thinking", "pensando...", "");
 
     let result = await tryLocalIntent(text);
     if (!result) {
       if (!settings.apiKey.trim()) {
         result = {
-          reply: "Para conversas com IA, toque na engrenagem e adicione sua chave gratuita do Google Gemini ou da OpenAI.",
-          tool: "Sem chave de API"
+          reply: "Adicione sua chave do Gemini nos ajustes para conversar comigo.",
+          tool: "toque em ••• no topo"
         };
       } else {
         try {
@@ -822,18 +735,18 @@ SEMPRE responda em JSON válido:
           if (history.length > 12) history = history.slice(-12);
         } catch (err) {
           result = {
-            reply: "Desculpe, não consegui falar com a inteligência artificial agora.",
+            reply: "Não consegui falar com a inteligência artificial agora.",
             tool: err.message
           };
         }
       }
     }
 
-    appendMessage("assistant", result.reply, result.tool);
+    if (result.tool) els.whisperSub.textContent = result.tool;
     speak(result.reply, resumeIdle);
   }
 
-  // MARK: - Settings Modal Wiring
+  // MARK: - Settings Modal
 
   function renderWebhooksSettings() {
     els.webhooksList.innerHTML = "";
@@ -862,6 +775,7 @@ SEMPRE responda em JSON válido:
     els.setWakeLock.checked = settings.wakeLock;
     els.setHaUrl.value = settings.haUrl;
     els.setHaToken.value = settings.haToken;
+    els.aiTestStatus.textContent = "";
     renderWebhooksSettings();
     els.settingsModal.classList.add("open");
   }
@@ -897,21 +811,26 @@ SEMPRE responda em JSON válido:
 
     if (!settings.apiKey) {
       els.aiTestStatus.textContent = "Cole sua chave do Google AI Studio primeiro.";
-      els.aiTestStatus.style.color = "var(--accent)";
       return;
     }
 
-    els.aiTestStatus.textContent = "Testando conexão com a IA...";
-    els.aiTestStatus.style.color = "var(--muted)";
+    els.aiTestStatus.textContent = "Testando...";
     try {
-      const raw = await callAI("Diga apenas: Gemini conectado com sucesso na sua JBL Go 2!");
+      const raw = await callAI("Diga apenas: Aura conectada com sucesso!");
       const res = await interpretAndRun(raw);
-      els.aiTestStatus.textContent = `✓ Conectado! Resposta: "${res.reply}"`;
+      els.aiTestStatus.textContent = `✓ ${res.reply}`;
       els.aiTestStatus.style.color = "var(--green)";
     } catch (err) {
-      els.aiTestStatus.textContent = `✕ Erro: ${err.message}`;
+      els.aiTestStatus.textContent = `✕ ${err.message}`;
       els.aiTestStatus.style.color = "var(--red)";
     }
+  };
+
+  els.testAudioBtn.onclick = () => {
+    unlockIOSAudioSync();
+    playChime("wake");
+    els.settingsModal.classList.remove("open");
+    speak("Olá, eu sou a Aura. Sua JBL está pronta.", resumeIdle);
   };
 
   els.syncHaBtn.onclick = () => {
@@ -932,39 +851,10 @@ SEMPRE responda em JSON válido:
     renderWebhooksSettings();
   };
 
-  // MARK: - Main Button Events
-
-  els.toggleHubBtn.onclick = () => {
-    unlockIOSAudioSync();
-    if (hubRunning) {
-      hubRunning = false;
-      window.speechSynthesis?.cancel();
-      stopRecognition(false);
-      updateWakeLock();
-      setState("standby", "Hub pausado");
-    } else {
-      hubRunning = true;
-      playChime("wake");
-      updateWakeLock();
-      if (settings.haUrl && settings.haToken) syncHomeAssistant();
-      if (settings.continuous) {
-        startRecognition(false);
-      } else {
-        setState("standby", "Hub ativo! Toque no orbe ou em Falar Agora.");
-      }
-    }
-  };
-
-  els.speakNowBtn.onclick = () => startCommandCapture();
-
-  els.testAudioBtn.onclick = () => {
-    unlockIOSAudioSync();
-    playChime("wake");
-    appendMessage("system", "Testando saída de áudio na JBL Go 2...", "Teste de Áudio");
-    speak("Olá! Sua JBL Go 2 está conectada e pronta para responder.", resumeIdle);
-  };
+  // MARK: - Orb & Optional Keyboard Drawer
 
   els.voiceOrb.onclick = () => {
+    els.textForm.classList.remove("open");
     if (state === "listening" || state === "speaking") {
       interruptAll();
     } else {
@@ -972,11 +862,17 @@ SEMPRE responda em JSON válido:
     }
   };
 
+  els.toggleKeyboardBtn.onclick = () => {
+    const open = els.textForm.classList.toggle("open");
+    if (open) els.textInput.focus();
+  };
+
   els.textForm.onsubmit = (e) => {
     e.preventDefault();
     const val = els.textInput.value.trim();
     if (!val) return;
     els.textInput.value = "";
+    els.textForm.classList.remove("open");
     unlockIOSAudioSync();
     stopRecognition(false);
     window.speechSynthesis?.cancel();

@@ -1,4 +1,4 @@
-const CACHE_NAME = "jbl-smart-hub-v3";
+const CACHE_NAME = "aura-hub-v4";
 const ASSETS = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {

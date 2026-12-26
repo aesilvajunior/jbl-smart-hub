@@ -1,5 +1,14 @@
-const CACHE_NAME = "aura-hub-v5";
-const ASSETS = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.json", "./icon.svg"];
+const CACHE_NAME = "aura-hub-v6";
+const ASSETS = [
+  "./",
+  "./index.html",
+  "./styles.css",
+  "./memory.js",
+  "./ambient.js",
+  "./app.js",
+  "./manifest.json",
+  "./icon.svg"
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));

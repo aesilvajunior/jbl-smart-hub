@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import UIKit
@@ -14,7 +15,8 @@ enum HubState: Equatable {
 final class SmartHubCoordinator: ObservableObject {
     @Published var state: HubState = .standby
     @Published var messages: [ChatMessage] = []
-    @Published var statusBanner: String = "Toque em Ativar Hub para conectar sua JBL Go 2"
+    @Published var statusBanner: String = "toque para conversar"
+    @Published var statusSubnote: String = ""
     @Published var isHubRunning: Bool = false
 
     var settings: AppSettings
@@ -26,8 +28,18 @@ final class SmartHubCoordinator: ObservableObject {
     let timerManager: TimerManager
     let smartHome: SmartHomeService
     let brain: AssistantBrain
+    var memoryStore: MemoryStore
+    let ambientEngine: AmbientSoundEngine
+    let liveClient: GeminiLiveClient
 
     private var cancellables = Set<AnyCancellable>()
+
+    var activeAudioLevel: Float {
+        if liveClient.isConnected {
+            return liveClient.audioLevel
+        }
+        return voiceEngine.audioLevel
+    }
 
     init() {
         let settings = AppSettings()
@@ -39,6 +51,9 @@ final class SmartHubCoordinator: ObservableObject {
         let timerManager = TimerManager()
         let smartHome = SmartHomeService()
         let brain = AssistantBrain(timerManager: timerManager, smartHome: smartHome)
+        let memoryStore = MemoryStore()
+        let ambientEngine = AmbientSoundEngine()
+        let liveClient = GeminiLiveClient()
 
         self.settings = settings
         self.audioManager = audioManager
@@ -49,64 +64,99 @@ final class SmartHubCoordinator: ObservableObject {
         self.timerManager = timerManager
         self.smartHome = smartHome
         self.brain = brain
+        self.memoryStore = memoryStore
+        self.ambientEngine = ambientEngine
+        self.liveClient = liveClient
 
         bindCallbacks()
     }
 
     private func bindCallbacks() {
         remoteController.onTriggerAssistant = { [weak self] in
-            self?.triggerActiveListening(source: "Botão da JBL")
+            self?.toggleLiveConversation()
         }
 
         remoteController.onStopAssistant = { [weak self] in
-            self?.interruptCurrentAction()
+            self?.stopLiveConversation()
         }
 
-        voiceEngine.onWakeWordDetected = { [weak self] in
-            self?.triggerActiveListening(source: "Palavra de ativação")
-        }
-
-        voiceEngine.onCommandCaptured = { [weak self] command in
-            Task { @MainActor in
-                await self?.handleCapturedCommand(command)
+        liveClient.onSpeakingChanged = { [weak self] speaking in
+            guard let self else { return }
+            self.ambientEngine.setDucked(speaking)
+            if self.liveClient.isConnected {
+                self.state = speaking ? .speaking : .listeningCommand
+                if !speaking {
+                    self.statusBanner = "ouvindo..."
+                }
             }
         }
 
-        audioManager.onInterruptionEnded = { [weak self] in
-            guard let self, self.isHubRunning else { return }
-            self.resumeIdleMode()
+        liveClient.onToolCall = { [weak self] _, name, args in
+            guard let self else { return "ok" }
+            return await self.executeLiveTool(name: name, args: args)
+        }
+
+        liveClient.onDisconnected = { [weak self] errorMsg in
+            guard let self else { return }
+            self.isHubRunning = false
+            self.ambientEngine.setDucked(false)
+            self.state = .standby
+            self.statusBanner = "toque para conversar"
+            self.statusSubnote = errorMsg ?? ""
         }
 
         timerManager.onTimerFired = { [weak self] timer in
             guard let self else { return }
-            self.audioManager.configureForHighQualityPlayback()
             self.chimePlayer.play(.timerAlarm)
-            let msg = "Atenção! O timer \(timer.label) terminou."
-            self.messages.append(ChatMessage(role: .system, text: msg))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                self.speakAndResume(msg)
+            if self.liveClient.isConnected {
+                self.liveClient.sendText("O timer \(timer.label) acabou de disparar. Avise o usuário de forma breve e simpática.")
+            } else {
+                self.statusBanner = "timer \(timer.label) terminou"
             }
         }
 
-        // Propaga mudanças de objetos internos para a interface SwiftUI
         audioManager.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
-        voiceEngine.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
-        speechSynthesizer.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        liveClient.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         timerManager.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        ambientEngine.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        memoryStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         smartHome.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         settings.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
     }
 
-    func startHub() async {
-        let granted = await voiceEngine.requestPermissions()
+    // MARK: - Gemini Live Session Control
+
+    func toggleLiveConversation() {
+        if liveClient.isConnected || state != .standby {
+            stopLiveConversation()
+        } else {
+            Task { await startLiveConversation() }
+        }
+    }
+
+    func startLiveConversation() async {
+        let apiKey = settings.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            statusBanner = "adicione sua chave do Gemini em •••"
+            statusSubnote = ""
+            return
+        }
+
+        let granted = await AVAudioApplication.requestRecordPermission()
         guard granted else {
-            statusBanner = voiceEngine.permissionError ?? "Permissões necessárias."
+            statusBanner = "microfone bloqueado nos Ajustes"
             return
         }
 
         isHubRunning = true
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
-        remoteController.activate()
+        remoteController.activate(statusText: "Aura ao vivo")
+        audioManager.configureForListening(preferBluetoothMic: settings.preferBluetoothMic)
+        chimePlayer.play(.wakeUp)
+
+        state = .listeningWakeWord
+        statusBanner = "conectando..."
+        statusSubnote = ""
 
         if settings.isHomeAssistantConfigured {
             await smartHome.refreshHomeAssistantDevices(
@@ -115,136 +165,286 @@ final class SmartHubCoordinator: ObservableObject {
             )
         }
 
-        resumeIdleMode()
+        liveClient.connect(
+            apiKey: apiKey,
+            model: settings.liveModel,
+            voiceName: settings.liveVoice,
+            systemInstruction: buildLiveSystemInstruction(),
+            tools: buildLiveTools()
+        )
     }
 
-    func stopHub() {
+    func stopLiveConversation() {
+        chimePlayer.play(.commandAccepted)
+        liveClient.disconnect(notify: false)
         isHubRunning = false
-        voiceEngine.stop()
-        speechSynthesizer.stop()
-        chimePlayer.stop()
-        audioManager.setBackgroundKeepAlive(enabled: false)
-        UIApplication.shared.isIdleTimerDisabled = false
+        ambientEngine.setDucked(false)
+        if ambientEngine.currentSound == nil {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         state = .standby
-        statusBanner = "Hub pausado"
-    }
-
-    func toggleHub() {
-        if isHubRunning {
-            stopHub()
-        } else {
-            Task { await startHub() }
-        }
-    }
-
-    func triggerActiveListening(source: String = "Manual") {
-        speechSynthesizer.stop()
-        chimePlayer.stop()
-
-        if !isHubRunning {
-            isHubRunning = true
-            remoteController.activate()
-        }
-
-        audioManager.configureForListening(preferBluetoothMic: settings.preferBluetoothMic)
-        chimePlayer.play(.wakeUp)
-        state = .listeningCommand
-        statusBanner = "Ouvindo (\(source))..."
-        remoteController.updateNowPlaying(statusText: "Ouvindo você...")
-
-        // Pequeno atraso para o chime não ser capturado pelo microfone
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
-            guard let self, self.state == .listeningCommand else { return }
-            self.voiceEngine.startCommandListening(localeIdentifier: self.settings.speechLocale)
-        }
+        statusBanner = "toque para conversar"
+        statusSubnote = ""
     }
 
     func submitTextCommand(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        voiceEngine.stop()
-        speechSynthesizer.stop()
-        Task {
-            await handleCapturedCommand(cleaned)
-        }
-    }
-
-    func interruptCurrentAction() {
-        speechSynthesizer.stop()
-        chimePlayer.stop()
-        voiceEngine.stop()
-        if isHubRunning {
-            resumeIdleMode()
+        if liveClient.isConnected {
+            statusBanner = "“\(cleaned)”"
+            liveClient.sendText(cleaned)
         } else {
-            state = .standby
-        }
-    }
-
-    private func handleCapturedCommand(_ command: String) async {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            chimePlayer.play(.error)
-            if isHubRunning { resumeIdleMode() } else { state = .standby }
-            return
-        }
-
-        chimePlayer.play(.commandAccepted)
-        messages.append(ChatMessage(role: .user, text: trimmed))
-        state = .thinking
-        statusBanner = "Pensando..."
-        remoteController.updateNowPlaying(statusText: "Processando...")
-
-        let response = await brain.process(command: trimmed, settings: settings)
-        messages.append(ChatMessage(role: .assistant, text: response.spokenReply, toolSummary: response.toolSummary))
-
-        speakAndResume(response.spokenReply)
-    }
-
-    private func speakAndResume(_ text: String) {
-        // Alterna para A2DP para falar com qualidade máxima na JBL Go 2!
-        audioManager.configureForHighQualityPlayback()
-        state = .speaking
-        statusBanner = "Respondendo na \(audioManager.connectedDeviceName)..."
-        remoteController.updateNowPlaying(statusText: "Respondendo...")
-
-        speechSynthesizer.speak(text, locale: settings.speechLocale) { [weak self] in
-            guard let self else { return }
-            if self.isHubRunning {
-                self.resumeIdleMode()
-            } else {
-                self.state = .standby
+            Task {
+                await startLiveConversation()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if liveClient.isConnected {
+                    liveClient.sendText(cleaned)
+                }
             }
         }
     }
 
     func resumeIdleMode() {
-        guard isHubRunning else {
-            state = .standby
-            return
+        UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake && (isHubRunning || ambientEngine.currentSound != nil)
+    }
+
+    // MARK: - Live System Prompt & Tools
+
+    private func buildLiveSystemInstruction() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "pt_BR")
+        fmt.dateStyle = .full
+        fmt.timeStyle = .short
+
+        let haText = smartHome.devices.isEmpty
+            ? ""
+            : "\nDispositivos Home Assistant:\n" + smartHome.devices.prefix(30).map { "- \($0.id) (\($0.name)): \($0.state)" }.joined(separator: "\n")
+
+        return """
+        Você é Aura, uma assistente inteligente minimalista e calorosa rodando na caixinha JBL Go 2 do usuário.
+        Fale sempre em português do Brasil de forma natural, humana, descontraída e objetiva (respostas curtas e agradáveis de ouvir).
+        Data e hora atual: \(fmt.string(from: Date())). Cidade padrão: \(settings.defaultCity).
+
+        \(memoryStore.formatForPrompt())\(haText)
+
+        Instruções:
+        - Quando o usuário disser "bom dia" ou pedir briefing: consulte o clima via get_weather e resuma 2 ou 3 notícias do dia com Google Search.
+        - Quando pedir som ambiente (chuva, lareira, ruído branco, oceano, relaxante), chame play_ambient_sound.
+        - Quando pedir para tocar algo no Spotify, chame open_spotify.
+        - Quando revelar nome ou preferências, salve com remember_fact.
+        - Quando se despedir ("tchau Aura"), despeça-se brevemente e chame end_session.
+        """
+    }
+
+    private func buildLiveTools() -> [[String: Any]] {
+        var declarations: [[String: Any]] = [
+            [
+                "name": "set_timer",
+                "description": "Inicia um timer regressivo em segundos.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "seconds": ["type": "INTEGER", "description": "Duração em segundos."],
+                        "label": ["type": "STRING", "description": "Nome curto do timer."]
+                    ],
+                    "required": ["seconds", "label"]
+                ]
+            ],
+            [
+                "name": "cancel_timers",
+                "description": "Cancela todos os timers ativos.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "confirm": ["type": "BOOLEAN", "description": "Sempre true."]
+                    ],
+                    "required": ["confirm"]
+                ]
+            ],
+            [
+                "name": "get_weather",
+                "description": "Consulta temperatura e condição climática atual de uma cidade.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "city": ["type": "STRING", "description": "Nome da cidade."]
+                    ],
+                    "required": ["city"]
+                ]
+            ],
+            [
+                "name": "play_ambient_sound",
+                "description": "Toca som ambiente em loop (chuva, lareira, ruido_branco, oceano, relaxante) com sleep timer opcional.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "sound": ["type": "STRING", "description": "Tipo de som ambiente."],
+                        "duration_minutes": ["type": "INTEGER", "description": "Minutos até desligar (0 sem limite)."]
+                    ],
+                    "required": ["sound", "duration_minutes"]
+                ]
+            ],
+            [
+                "name": "stop_ambient_sound",
+                "description": "Para o som ambiente atual.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "confirm": ["type": "BOOLEAN", "description": "Sempre true."]
+                    ],
+                    "required": ["confirm"]
+                ]
+            ],
+            [
+                "name": "open_spotify",
+                "description": "Abre o Spotify no iPhone buscando uma música, artista ou playlist.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "query": ["type": "STRING", "description": "Música, artista ou playlist."]
+                    ],
+                    "required": ["query"]
+                ]
+            ],
+            [
+                "name": "run_apple_shortcut",
+                "description": "Executa um Atalho da Apple pelo nome.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "name": ["type": "STRING", "description": "Nome exato do Atalho."]
+                    ],
+                    "required": ["name"]
+                ]
+            ],
+            [
+                "name": "remember_fact",
+                "description": "Salva uma informação pessoal do usuário na memória local.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "fact": ["type": "STRING", "description": "Fato curto para lembrar."]
+                    ],
+                    "required": ["fact"]
+                ]
+            ],
+            [
+                "name": "forget_fact",
+                "description": "Remove um fato da memória local.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "query": ["type": "STRING", "description": "Palavra-chave do fato."]
+                    ],
+                    "required": ["query"]
+                ]
+            ],
+            [
+                "name": "end_session",
+                "description": "Encerra a sessão de conversa quando o usuário se despedir.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "confirm": ["type": "BOOLEAN", "description": "Sempre true."]
+                    ],
+                    "required": ["confirm"]
+                ]
+            ]
+        ]
+
+        if settings.isHomeAssistantConfigured {
+            declarations.append([
+                "name": "home_assistant_control",
+                "description": "Controla dispositivo no Home Assistant.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "domain": ["type": "STRING", "description": "Domínio (light, switch, scene)."],
+                        "service": ["type": "STRING", "description": "Serviço (turn_on, turn_off, toggle)."],
+                        "entity_id": ["type": "STRING", "description": "ID da entidade."]
+                    ],
+                    "required": ["domain", "service", "entity_id"]
+                ]
+            ])
         }
 
-        UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
+        return [
+            ["googleSearch": [String: Any]()],
+            ["functionDeclarations": declarations]
+        ]
+    }
 
-        switch settings.activationMode {
-        case .buttonOnly:
-            voiceEngine.stop()
-            audioManager.configureForHighQualityPlayback()
-            audioManager.setBackgroundKeepAlive(enabled: settings.backgroundKeepAlive)
-            state = .standby
-            statusBanner = "Pronto (A2DP HD) • Aperte Play na JBL Go 2"
-            remoteController.updateNowPlaying(statusText: "Aperte Play na JBL para falar")
+    private func executeLiveTool(name: String, args: [String: Any]) async -> String {
+        switch name {
+        case "set_timer":
+            let secs = (args["seconds"] as? Int) ?? Int((args["seconds"] as? Double) ?? 60)
+            let label = (args["label"] as? String) ?? "timer"
+            _ = timerManager.addTimer(seconds: secs, label: label)
+            return "Timer \(label) iniciado por \(secs) segundos."
 
-        case .hybrid, .wakeWordOnly:
-            audioManager.setBackgroundKeepAlive(enabled: settings.backgroundKeepAlive)
-            audioManager.configureForListening(preferBluetoothMic: settings.preferBluetoothMic)
-            voiceEngine.startWakeWordListening(
-                localeIdentifier: settings.speechLocale,
-                wakeWords: settings.wakeWords
+        case "cancel_timers":
+            let n = timerManager.cancelAllTimers()
+            return n > 0 ? "\(n) timer(s) cancelado(s)." : "Nenhum timer ativo."
+
+        case "get_weather":
+            let city = (args["city"] as? String) ?? settings.defaultCity
+            if let report = try? await WeatherService.fetchWeather(for: city) {
+                return report.spokenSummary
+            }
+            return "Não consegui consultar o clima para \(city)."
+
+        case "play_ambient_sound":
+            let sound = (args["sound"] as? String) ?? "chuva"
+            let mins = (args["duration_minutes"] as? Int) ?? Int((args["duration_minutes"] as? Double) ?? 0)
+            let played = ambientEngine.play(soundName: sound, durationMinutes: mins)
+            return mins > 0 ? "Tocando \(played.displayLabel) por \(mins) minutos." : "Tocando \(played.displayLabel)."
+
+        case "stop_ambient_sound":
+            ambientEngine.stop()
+            return "Som ambiente desligado."
+
+        case "open_spotify":
+            let query = (args["query"] as? String) ?? ""
+            let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+            if let url = URL(string: "spotify:search:\(encoded)") {
+                UIApplication.shared.open(url)
+            }
+            return "Abrindo Spotify com a busca \(query)."
+
+        case "run_apple_shortcut":
+            let shortcutName = (args["name"] as? String) ?? ""
+            return smartHome.runAppleShortcut(name: shortcutName)
+
+        case "remember_fact":
+            let fact = (args["fact"] as? String) ?? ""
+            memoryStore.remember(fact)
+            return "Salvo na memória: \(fact)"
+
+        case "forget_fact":
+            let q = (args["query"] as? String) ?? ""
+            let removed = memoryStore.forget(matching: q)
+            return removed > 0 ? "Informação removida." : "Nada encontrado."
+
+        case "end_session":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                self?.stopLiveConversation()
+            }
+            return "Sessão será encerrada após a despedida."
+
+        case "home_assistant_control":
+            let domain = (args["domain"] as? String) ?? "homeassistant"
+            let service = (args["service"] as? String) ?? "toggle"
+            let entity = (args["entity_id"] as? String) ?? ""
+            return await smartHome.callHomeAssistantService(
+                baseURL: settings.homeAssistantURL,
+                token: settings.homeAssistantToken,
+                domain: domain,
+                service: service,
+                entityId: entity
             )
-            state = .listeningWakeWord
-            let firstWake = settings.wakeWords.first ?? "ei jbl"
-            statusBanner = "Diga \"\(firstWake)\" ou aperte Play na JBL"
-            remoteController.updateNowPlaying(statusText: "Ouvindo: \(firstWake)")
+
+        default:
+            return "Ferramenta não encontrada."
         }
     }
 }

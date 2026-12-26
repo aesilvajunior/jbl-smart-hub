@@ -7,20 +7,12 @@ struct ContentView: View {
     @State private var textInput = ""
 
     private var whisperText: String {
-        switch coordinator.state {
-        case .listeningCommand:
-            let live = coordinator.voiceEngine.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            return live.isEmpty ? "ouvindo..." : "“\(live)”"
-        case .thinking:
-            return "pensando..."
-        case .speaking:
-            return coordinator.messages.last(where: { $0.role == .assistant })?.text ?? ""
-        case .listeningWakeWord:
-            let wake = coordinator.settings.wakeWords.first ?? "aura"
-            return "diga “\(wake)”"
-        case .standby:
-            return "toque para falar"
+        if coordinator.liveClient.isConnected {
+            let caption = coordinator.liveClient.liveCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !caption.isEmpty { return caption }
+            return coordinator.state == .speaking ? "" : "ouvindo..."
         }
+        return coordinator.statusBanner
     }
 
     var body: some View {
@@ -62,14 +54,10 @@ struct ContentView: View {
                 VStack(spacing: 34) {
                     VoiceOrbView(
                         state: coordinator.state,
-                        audioLevel: coordinator.voiceEngine.audioLevel
+                        audioLevel: coordinator.activeAudioLevel
                     ) {
                         showKeyboard = false
-                        if coordinator.state == .listeningCommand || coordinator.state == .speaking {
-                            coordinator.interruptCurrentAction()
-                        } else {
-                            coordinator.triggerActiveListening(source: "Orb")
-                        }
+                        coordinator.toggleLiveConversation()
                     }
 
                     VStack(spacing: 6) {
@@ -80,9 +68,13 @@ struct ContentView: View {
                             .lineLimit(3)
                             .padding(.horizontal, 32)
 
-                        if coordinator.audioManager.isBluetoothConnected {
+                        if !coordinator.statusSubnote.isEmpty {
+                            Text(coordinator.statusSubnote.lowercased())
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.34))
+                        } else if coordinator.audioManager.isBluetoothConnected {
                             Text(coordinator.audioManager.connectedDeviceName.lowercased())
-                                .font(.system(size: 11, weight: .regular))
+                                .font(.system(size: 11))
                                 .tracking(1.2)
                                 .foregroundStyle(Color.white.opacity(0.30))
                         }
@@ -92,10 +84,10 @@ struct ContentView: View {
 
                 Spacer()
 
-                // Rodapé discreto (timers ativos + ícone opcional de teclado)
+                // Rodapé minimalista: pílulas de som ambiente / timers ativos + teclado opcional
                 if showKeyboard {
                     HStack(spacing: 8) {
-                        TextField("digite um comando...", text: $textInput)
+                        TextField("escreva para a Aura...", text: $textInput)
                             .textFieldStyle(.plain)
                             .foregroundStyle(.white)
                             .font(.system(size: 15))
@@ -118,14 +110,32 @@ struct ContentView: View {
                     .padding(.bottom, 12)
                 } else {
                     HStack {
-                        if !coordinator.timerManager.activeTimers.isEmpty {
+                        if coordinator.ambientEngine.currentSound != nil || !coordinator.timerManager.activeTimers.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
+                                    if let ambientText = coordinator.ambientEngine.formattedPillText {
+                                        HStack(spacing: 6) {
+                                            Text(ambientText)
+                                                .font(.system(size: 12).monospacedDigit())
+                                                .foregroundStyle(Color.white.opacity(0.84))
+                                            Button {
+                                                coordinator.ambientEngine.stop()
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(Color.white.opacity(0.45))
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Color.white.opacity(0.07), in: Capsule())
+                                    }
+
                                     ForEach(coordinator.timerManager.activeTimers) { timer in
                                         HStack(spacing: 6) {
                                             Text("\(timer.formattedRemaining) · \(timer.label)")
-                                                .font(.system(size: 12, weight: .regular).monospacedDigit())
-                                                .foregroundStyle(Color.white.opacity(0.82))
+                                                .font(.system(size: 12).monospacedDigit())
+                                                .foregroundStyle(Color.white.opacity(0.84))
                                             Button {
                                                 coordinator.timerManager.cancelTimer(id: timer.id)
                                             } label: {

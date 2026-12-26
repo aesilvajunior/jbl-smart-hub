@@ -30,20 +30,20 @@
     </header>
 
     <main class="center-stage">
-      <button id="voiceOrb" class="orb-button" data-state="standby" aria-label="Falar com Aura">
+      <button id="voiceOrb" class="orb-button" data-state="standby" aria-label="Conversar com Aura">
         <span class="orb-aura"></span>
         <span class="orb-ring"></span>
         <span class="orb-sphere"></span>
       </button>
 
       <div class="whisper-area">
-        <div id="whisperMain" class="whisper-main">toque para falar</div>
+        <div id="whisperMain" class="whisper-main">toque para conversar</div>
         <div id="whisperSub" class="whisper-sub"></div>
       </div>
     </main>
 
     <footer class="bottom-chrome">
-      <div id="timersStrip" class="timers-minimal"></div>
+      <div id="statusPills" class="timers-minimal"></div>
       <button id="toggleKeyboardBtn" class="ghost-btn" aria-label="Digitar comando">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
           <rect x="3" y="6" width="18" height="12" rx="2.5"/>
@@ -55,7 +55,7 @@
 
   <!-- Optional minimalist text input drawer -->
   <form id="textForm" class="command-drawer">
-    <input id="textInput" type="text" placeholder="digite um comando..." autocomplete="off" />
+    <input id="textInput" type="text" placeholder="escreva para a Aura..." autocomplete="off" />
     <button type="submit" class="drawer-send" aria-label="Enviar">↑</button>
   </form>
 
@@ -68,24 +68,22 @@
       </div>
 
       <div class="field-group">
-        <h3>Inteligência Artificial</h3>
+        <h3>Gemini Live (Tempo Real)</h3>
         <label>
-          Provedor
-          <select id="setProvider">
-            <option value="gemini">Google Gemini</option>
-            <option value="openai">OpenAI (GPT)</option>
-          </select>
-        </label>
-        <label>
-          Modelo
-          <input id="setModel" type="text" placeholder="gemini-2.5-flash" />
-        </label>
-        <label>
-          Chave da API (salva apenas neste iPhone)
+          Chave da API do Google AI Studio (salva só neste iPhone)
           <input id="setApiKey" type="password" placeholder="AIza..." />
         </label>
         <label>
-          Voz neural (Gemini TTS)
+          Modelo Live
+          <select id="setLiveModel">
+            <option value="gemini-2.5-flash-native-audio-preview-12-2025">Gemini 2.5 Flash Live (Recomendado)</option>
+            <option value="gemini-live-1">Gemini Live 1 (GA)</option>
+            <option value="gemini-3.1-flash-live-preview">Gemini 3.1 Flash Live</option>
+            <option value="gemini-4-live">Gemini 4 Live</option>
+          </select>
+        </label>
+        <label>
+          Voz da Aura
           <select id="setVoice">
             <option value="Aoede">Aoede (feminina · calorosa)</option>
             <option value="Kore">Kore (feminina · clara)</option>
@@ -97,68 +95,66 @@
         </label>
         <div class="action-row">
           <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="pill-btn">Gerar chave AI Studio</a>
-          <button id="testAiBtn" type="button" class="pill-btn">Testar Gemini</button>
-          <button id="testAudioBtn" type="button" class="pill-btn">Testar voz JBL</button>
+          <button id="testAudioBtn" type="button" class="pill-btn">Testar som JBL</button>
         </div>
         <div id="aiTestStatus" class="status-note"></div>
       </div>
 
-      <audio id="auraPlayer" playsinline style="display:none;"></audio>
-
       <div class="field-group">
-        <h3>Voz &amp; Tela</h3>
+        <h3>Você &amp; Memória</h3>
         <label>
-          Palavras de ativação
-          <input id="setWakeWords" type="text" placeholder="aura, ei jbl, jarvis" />
+          Seu nome
+          <input id="setUserName" type="text" placeholder="Como a Aura deve te chamar" />
         </label>
         <label>
-          Cidade padrão (clima)
+          Sua cidade (clima &amp; briefing)
           <input id="setCity" type="text" placeholder="São Paulo" />
         </label>
-        <div class="toggle-row">
-          <span>Escuta contínua</span>
-          <input id="setContinuous" type="checkbox" />
-        </div>
         <div class="toggle-row">
           <span>Manter tela ligada</span>
           <input id="setWakeLock" type="checkbox" />
         </div>
-      </div>
-
-      <div class="field-group">
-        <h3>Home Assistant</h3>
-        <label>
-          URL
-          <input id="setHaUrl" type="url" placeholder="http://homeassistant.local:8123" />
-        </label>
-        <label>
-          Long-Lived Access Token
-          <input id="setHaToken" type="password" placeholder="Token" />
-        </label>
+        <div id="memorySummary" class="status-note"></div>
         <div class="action-row">
-          <button id="syncHaBtn" type="button" class="pill-btn">Sincronizar dispositivos</button>
-        </div>
-        <div id="haStatus" class="status-note"></div>
-      </div>
-
-      <div class="field-group">
-        <h3>Webhooks Locais</h3>
-        <div id="webhooksList"></div>
-        <label>
-          Nome
-          <input id="newHookName" type="text" placeholder="Ex: Luz da Sala" />
-        </label>
-        <label>
-          URL HTTP
-          <input id="newHookUrl" type="url" placeholder="http://192.168.1.50/toggle" />
-        </label>
-        <div class="action-row">
-          <button id="addHookBtn" type="button" class="pill-btn">Adicionar webhook</button>
+          <button id="clearMemoryBtn" type="button" class="pill-btn">Limpar memórias</button>
         </div>
       </div>
+
+      <details class="field-group">
+        <summary style="cursor:pointer; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:rgba(255,255,255,0.45);">Avançado · Casa Inteligente</summary>
+        <div style="display:flex; flex-direction:column; gap:10px; margin-top:12px;">
+          <label>
+            URL do Home Assistant
+            <input id="setHaUrl" type="url" placeholder="http://homeassistant.local:8123" />
+          </label>
+          <label>
+            Long-Lived Access Token
+            <input id="setHaToken" type="password" placeholder="Token" />
+          </label>
+          <div class="action-row">
+            <button id="syncHaBtn" type="button" class="pill-btn">Sincronizar HA</button>
+          </div>
+          <div id="haStatus" class="status-note"></div>
+
+          <div id="webhooksList"></div>
+          <label>
+            Webhook · Nome
+            <input id="newHookName" type="text" placeholder="Ex: Luz da Sala" />
+          </label>
+          <label>
+            Webhook · URL HTTP
+            <input id="newHookUrl" type="url" placeholder="http://192.168.1.50/toggle" />
+          </label>
+          <div class="action-row">
+            <button id="addHookBtn" type="button" class="pill-btn">Adicionar webhook</button>
+          </div>
+        </div>
+      </details>
     </div>
   </div>
 
+  <script src="./memory.js"></script>
+  <script src="./ambient.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

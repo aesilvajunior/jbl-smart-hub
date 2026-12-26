@@ -1,16 +1,17 @@
 (() => {
   const STORAGE_KEY = "jbl_smart_hub_pwa_v1";
-  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const LIVE_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+  const FALLBACK_MODELS = [
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-live-1",
+    "gemini-3.1-flash-live-preview"
+  ];
 
   const defaultSettings = {
-    provider: "gemini",
-    model: "gemini-2.5-flash",
+    liveModel: "gemini-2.5-flash-native-audio-preview-12-2025",
     voice: "Aoede",
     apiKey: "",
-    wakeWordsRaw: "aura, ei jbl, ok jbl, jarvis",
     city: "São Paulo",
-    continuous: false,
     wakeLock: true,
     haUrl: "",
     haToken: "",
@@ -18,54 +19,46 @@
   };
 
   let settings = loadSettings();
-  let state = "standby"; // standby | listening | thinking | speaking
-  let wakeLockSentinel = null;
-  let audioCtx = null;
-  let playerUnlocked = false;
-  let ttsFallbackUnlocked = false;
-  let currentAudioURL = null;
+  let state = "standby"; // standby | wake (connecting) | listening | thinking | speaking
+  let ws = null;
+  let setupComplete = false;
+  let activeModelIndex = 0;
 
-  // MediaRecorder + VAD state
-  let mediaStream = null;
-  let mediaRecorder = null;
-  let recordedChunks = [];
-  let recordedMimeType = "audio/mp4";
-  let vadFrameId = null;
-  let vadAnalyser = null;
-  let vadSource = null;
-  let speechDetected = false;
-  let lastSoundAt = 0;
-  let recordingStartAt = 0;
-  let maxRecordTimer = null;
+  // Web Audio streaming (16 kHz in -> 24 kHz out)
+  let audioCtx = null;
+  let micStream = null;
+  let micSource = null;
+  let micProcessor = null;
+  let nextPlayTime = 0;
+  let scheduledSources = [];
+  let speakingEndTimer = null;
+  let wakeLockSentinel = null;
 
   let activeTimers = [];
   let haDevices = [];
-  let history = [];
 
   const els = {
     statusDot: document.getElementById("statusDot"),
     voiceOrb: document.getElementById("voiceOrb"),
     whisperMain: document.getElementById("whisperMain"),
     whisperSub: document.getElementById("whisperSub"),
-    timersStrip: document.getElementById("timersStrip"),
+    statusPills: document.getElementById("statusPills"),
     toggleKeyboardBtn: document.getElementById("toggleKeyboardBtn"),
     textForm: document.getElementById("textForm"),
     textInput: document.getElementById("textInput"),
-    auraPlayer: document.getElementById("auraPlayer"),
     openSettingsBtn: document.getElementById("openSettingsBtn"),
     closeSettingsBtn: document.getElementById("closeSettingsBtn"),
     settingsModal: document.getElementById("settingsModal"),
-    setProvider: document.getElementById("setProvider"),
-    setModel: document.getElementById("setModel"),
-    setVoice: document.getElementById("setVoice"),
     setApiKey: document.getElementById("setApiKey"),
-    testAiBtn: document.getElementById("testAiBtn"),
+    setLiveModel: document.getElementById("setLiveModel"),
+    setVoice: document.getElementById("setVoice"),
     testAudioBtn: document.getElementById("testAudioBtn"),
     aiTestStatus: document.getElementById("aiTestStatus"),
-    setWakeWords: document.getElementById("setWakeWords"),
+    setUserName: document.getElementById("setUserName"),
     setCity: document.getElementById("setCity"),
-    setContinuous: document.getElementById("setContinuous"),
     setWakeLock: document.getElementById("setWakeLock"),
+    memorySummary: document.getElementById("memorySummary"),
+    clearMemoryBtn: document.getElementById("clearMemoryBtn"),
     setHaUrl: document.getElementById("setHaUrl"),
     setHaToken: document.getElementById("setHaToken"),
     syncHaBtn: document.getElementById("syncHaBtn"),
@@ -89,38 +82,6 @@
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   }
 
-  function normalize(str) {
-    return (str || "")
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .trim();
-  }
-
-  // MARK: - iOS Safari Audio Unlock (HTMLAudioElement + AudioContext)
-
-  function makeSilentWavURL() {
-    const sampleRate = 8000;
-    const numSamples = 400; // 50ms
-    const buffer = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buffer);
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, "RIFF");
-    view.setUint32(4, 36 + numSamples * 2, true);
-    writeStr(8, "WAVE");
-    writeStr(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, "data");
-    view.setUint32(40, numSamples * 2, true);
-    return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
-  }
-
   function ensureAudioContext() {
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -129,43 +90,16 @@
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
     }
-  }
-
-  function unlockIOSAudioSync() {
-    ensureAudioContext();
-
-    // Desbloqueia o <audio> persistente sincronamente no toque (crucial no iOS Safari!)
-    if (!playerUnlocked && els.auraPlayer) {
-      const silentURL = makeSilentWavURL();
-      els.auraPlayer.src = silentURL;
-      els.auraPlayer.play()
-        .then(() => {
-          playerUnlocked = true;
-          URL.revokeObjectURL(silentURL);
-        })
-        .catch(() => {});
-    }
-
-    if (!ttsFallbackUnlocked && "speechSynthesis" in window) {
-      try {
-        const u = new SpeechSynthesisUtterance(" ");
-        u.lang = "pt-BR";
-        u.volume = 0;
-        u.rate = 10;
-        window.speechSynthesis.speak(u);
-        ttsFallbackUnlocked = true;
-      } catch {}
-    }
+    return audioCtx;
   }
 
   function playChime(type) {
-    ensureAudioContext();
-    if (!audioCtx) return;
-
-    const sequences = {
-      wake: [[587.33, 0.08], [880.0, 0.13]],
-      accepted: [[880.0, 0.07], [659.25, 0.10]],
-      error: [[329.63, 0.11], [246.94, 0.15]],
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    const seqs = {
+      connect: [[523.25, 0.08], [783.99, 0.14]],
+      disconnect: [[659.25, 0.08], [440.0, 0.12]],
+      error: [[329.63, 0.10], [246.94, 0.14]],
       alarm: [
         [880.0, 0.14], [0, 0.07],
         [880.0, 0.14], [0, 0.07],
@@ -174,25 +108,23 @@
         [1174.66, 0.30]
       ]
     };
-
-    const notes = sequences[type] || sequences.wake;
-    let time = audioCtx.currentTime + 0.02;
-
+    const notes = seqs[type] || seqs.connect;
+    let t = ctx.currentTime + 0.02;
     for (const [freq, dur] of notes) {
       if (freq > 0) {
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
         osc.type = "sine";
-        osc.frequency.setValueAtTime(freq, time);
-        gain.gain.setValueAtTime(0.0001, time);
-        gain.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.36 : 0.18, time + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, time + dur);
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start(time);
-        osc.stop(time + dur + 0.01);
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(type === "alarm" ? 0.36 : 0.16, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        osc.connect(g);
+        g.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + dur + 0.01);
       }
-      time += dur;
+      t += dur;
     }
   }
 
@@ -200,7 +132,8 @@
 
   async function updateWakeLock() {
     try {
-      if (settings.wakeLock && "wakeLock" in navigator) {
+      const shouldKeep = settings.wakeLock && (state !== "standby" || Boolean(window.AuraAmbientEngine.getState()));
+      if (shouldKeep && "wakeLock" in navigator) {
         if (!wakeLockSentinel) {
           wakeLockSentinel = await navigator.wakeLock.request("screen");
           wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
@@ -216,378 +149,18 @@
     if (document.visibilityState === "visible") updateWakeLock();
   });
 
-  // MARK: - UI State
+  // MARK: - UI State & Footer Pills
 
-  function setState(newState, mainText, subText = "") {
+  function setState(newState, mainText, subText) {
     state = newState;
     els.voiceOrb.dataset.state = newState;
     els.statusDot.classList.toggle("active", newState !== "standby");
-    if (newState !== "listening") {
+    if (newState === "standby") {
       els.voiceOrb.style.setProperty("--level", "0");
     }
     if (mainText !== undefined) els.whisperMain.textContent = mainText;
     if (subText !== undefined) els.whisperSub.textContent = subText;
-  }
-
-  // MARK: - Reliable iOS Voice Capture (MediaRecorder + Real-Time VAD)
-
-  function pickRecorderMimeType() {
-    if (typeof MediaRecorder === "undefined") return "";
-    const candidates = [
-      "audio/mp4",
-      "audio/webm;codecs=opus",
-      "audio/webm",
-      "audio/ogg;codecs=opus"
-    ];
-    for (const mime of candidates) {
-      if (MediaRecorder.isTypeSupported(mime)) return mime;
-    }
-    return "";
-  }
-
-  function cleanupMic() {
-    cancelAnimationFrame(vadFrameId);
-    vadFrameId = null;
-    clearTimeout(maxRecordTimer);
-    maxRecordTimer = null;
-
-    if (vadSource) {
-      try { vadSource.disconnect(); } catch {}
-      vadSource = null;
-    }
-    vadAnalyser = null;
-
-    if (mediaStream) {
-      mediaStream.getTracks().forEach(t => t.stop());
-      mediaStream = null;
-    }
-    els.voiceOrb.style.setProperty("--level", "0");
-  }
-
-  async function startVoiceRecording() {
-    stopPlayback();
-
-    if (!settings.apiKey.trim()) {
-      setState("standby", "adicione sua chave do Gemini em •••", "necessária para voz natural");
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setState("standby", "microfone indisponível neste navegador", "abra pelo Safari em HTTPS");
-      return;
-    }
-
-    setState("listening", "ouvindo...", "toque no orb para enviar");
-    playChime("wake");
-
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
-      });
-    } catch (err) {
-      setState("standby", "permissão de microfone negada", "libere em Ajustes > Safari > Microfone");
-      return;
-    }
-
-    recordedChunks = [];
-    recordedMimeType = pickRecorderMimeType();
-
-    try {
-      mediaRecorder = recordedMimeType
-        ? new MediaRecorder(mediaStream, { mimeType: recordedMimeType })
-        : new MediaRecorder(mediaStream);
-    } catch {
-      mediaRecorder = new MediaRecorder(mediaStream);
-    }
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
-    };
-
-    mediaRecorder.onstop = () => {
-      const mime = (mediaRecorder && mediaRecorder.mimeType) || recordedMimeType || "audio/mp4";
-      const blob = new Blob(recordedChunks, { type: mime });
-      cleanupMic();
-
-      if (blob.size < 1200) {
-        setState("standby", "toque para falar", "não ouvi áudio suficiente");
-        return;
-      }
-      processRecordedAudio(blob, mime);
-    };
-
-    // Analisador em tempo real para animar o orb + detectar silêncio automático
-    ensureAudioContext();
-    if (audioCtx) {
-      vadSource = audioCtx.createMediaStreamSource(mediaStream);
-      vadAnalyser = audioCtx.createAnalyser();
-      vadAnalyser.fftSize = 512;
-      vadSource.connect(vadAnalyser);
-    }
-
-    speechDetected = false;
-    recordingStartAt = Date.now();
-    lastSoundAt = Date.now();
-    mediaRecorder.start(250);
-
-    // Limite máximo de 15 segundos por comando
-    maxRecordTimer = setTimeout(() => stopVoiceRecording(), 15000);
-
-    monitorAudioLevel();
-  }
-
-  function monitorAudioLevel() {
-    if (!vadAnalyser || state !== "listening") return;
-    const data = new Uint8Array(vadAnalyser.fftSize);
-    vadAnalyser.getByteTimeDomainData(data);
-
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) {
-      const v = (data[i] - 128) / 128;
-      sum += v * v;
-    }
-    const rms = Math.sqrt(sum / data.length);
-    const visualLevel = Math.min(1, rms * 6.5);
-    els.voiceOrb.style.setProperty("--level", visualLevel.toFixed(3));
-
-    const now = Date.now();
-    if (rms > 0.025) {
-      speechDetected = true;
-      lastSoundAt = now;
-      els.whisperSub.textContent = "captando voz...";
-    } else if (speechDetected && now - lastSoundAt > 1600 && now - recordingStartAt > 1200) {
-      // Usuário terminou de falar -> envia automaticamente!
-      stopVoiceRecording();
-      return;
-    }
-
-    vadFrameId = requestAnimationFrame(monitorAudioLevel);
-  }
-
-  function stopVoiceRecording() {
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      try {
-        mediaRecorder.stop();
-      } catch {
-        cleanupMic();
-        setState("standby", "toque para falar", "");
-      }
-    } else {
-      cleanupMic();
-    }
-  }
-
-  function blobToBase64(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const res = String(reader.result || "");
-        const idx = res.indexOf(",");
-        resolve(idx >= 0 ? res.slice(idx + 1) : res);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-  }
-
-  // MARK: - Natural Neural TTS (Gemini 2.5 Flash TTS / OpenAI TTS + Fallback)
-
-  function stopPlayback() {
-    if (els.auraPlayer) {
-      els.auraPlayer.pause();
-      els.auraPlayer.currentTime = 0;
-    }
-    if (currentAudioURL) {
-      URL.revokeObjectURL(currentAudioURL);
-      currentAudioURL = null;
-    }
-    window.speechSynthesis?.cancel();
-  }
-
-  function pcmBase64ToWavBlob(base64PCM, sampleRate = 24000) {
-    const bin = atob(base64PCM);
-    const pcmLen = bin.length;
-    const buffer = new ArrayBuffer(44 + pcmLen);
-    const view = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
-
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, "RIFF");
-    view.setUint32(4, 36 + pcmLen, true);
-    writeStr(8, "WAVE");
-    writeStr(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, 1, true); // Mono
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, "data");
-    view.setUint32(40, pcmLen, true);
-
-    for (let i = 0; i < pcmLen; i++) {
-      bytes[44 + i] = bin.charCodeAt(i);
-    }
-    return new Blob([buffer], { type: "audio/wav" });
-  }
-
-  async function synthesizeGeminiNeuralTTS(text) {
-    const apiKey = settings.apiKey.trim();
-    const voiceName = settings.voice || "Aoede";
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: `Fale em português do Brasil de forma natural, calorosa, fluida e humana: ${text}` }
-            ]
-          }
-        ],
-        generationConfig: {
-          temperature: 1.0,
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName }
-            }
-          }
-        }
-      })
-    });
-
-    if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
-    const data = await res.json();
-    const inline = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-    if (!inline?.data) throw new Error("Áudio vazio do Gemini TTS");
-    return pcmBase64ToWavBlob(inline.data, 24000);
-  }
-
-  async function synthesizeOpenAITTS(text) {
-    const res = await fetch("https://api.openai.com/v1/audio/speech", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${settings.apiKey.trim()}`
-      },
-      body: JSON.stringify({
-        model: "tts-1",
-        voice: "nova",
-        input: text
-      })
-    });
-    if (!res.ok) throw new Error(`OpenAI TTS HTTP ${res.status}`);
-    return await res.blob();
-  }
-
-  function playBlobOnJBL(blob, onDone) {
-    stopPlayback();
-    currentAudioURL = URL.createObjectURL(blob);
-    els.auraPlayer.src = currentAudioURL;
-    els.auraPlayer.volume = 1.0;
-
-    let finished = false;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      onDone?.();
-    };
-
-    els.auraPlayer.onended = done;
-    els.auraPlayer.onerror = done;
-
-    // Pausa curta no iOS para garantir retorno HFP -> A2DP de alta qualidade na JBL Go 2
-    const delay = isIOS ? 250 : 20;
-    setTimeout(() => {
-      els.auraPlayer.play().catch(() => {
-        // Se Safari bloquear autoplay por algum motivo, cai para speechSynthesis
-        done();
-      });
-    }, delay);
-  }
-
-  function speakFallbackRobot(text, onDone) {
-    if (!("speechSynthesis" in window)) {
-      onDone?.();
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = "pt-BR";
-    utter.rate = 1.02;
-    const voices = window.speechSynthesis.getVoices();
-    const pt = voices.find(v => v.lang.toLowerCase().startsWith("pt-br") && /luciana|fernanda|google|enhanced/i.test(v.name)) ||
-      voices.find(v => v.lang.toLowerCase().startsWith("pt"));
-    if (pt) utter.voice = pt;
-
-    let finished = false;
-    const done = () => { if (!finished) { finished = true; onDone?.(); } };
-    utter.onend = done;
-    utter.onerror = done;
-    window.speechSynthesis.speak(utter);
-    setTimeout(done, Math.max(4500, text.length * 120));
-  }
-
-  async function speakNatural(text, subNote = "") {
-    const clean = (text || "").replace(/[*#`]/g, "").trim();
-    if (!clean) {
-      setState("standby", "toque para falar", "");
-      return;
-    }
-
-    const onFinished = () => {
-      if (state === "speaking") {
-        setState("standby", "toque para falar", "");
-      }
-    };
-
-    // Usa voz neural natural se houver chave de API
-    if (settings.apiKey.trim()) {
-      setState("thinking", clean, "gerando voz natural...");
-      try {
-        const audioBlob = settings.provider === "openai"
-          ? await synthesizeOpenAITTS(clean)
-          : await synthesizeGeminiNeuralTTS(clean);
-        setState("speaking", clean, subNote);
-        playBlobOnJBL(audioBlob, onFinished);
-        return;
-      } catch (err) {
-        // Fallback silencioso para speechSynthesis se TTS neural falhar/429
-        setState("speaking", clean, subNote || "voz local (fallback)");
-        speakFallbackRobot(clean, onFinished);
-        return;
-      }
-    }
-
-    setState("speaking", clean, subNote);
-    speakFallbackRobot(clean, onFinished);
-  }
-
-  // MARK: - Timers
-
-  function addTimer(seconds, label) {
-    const secs = Math.max(1, Math.round(seconds));
-    activeTimers.push({
-      id: Date.now() + Math.random(),
-      label: label || "timer",
-      endAt: Date.now() + secs * 1000
-    });
-    renderTimers();
-  }
-
-  function cancelAllTimers() {
-    const count = activeTimers.length;
-    activeTimers = [];
-    renderTimers();
-    return count;
+    updateWakeLock();
   }
 
   function formatRemaining(ms) {
@@ -599,65 +172,673 @@
     return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   }
 
-  function renderTimers() {
-    els.timersStrip.innerHTML = "";
+  function renderPills() {
+    els.statusPills.innerHTML = "";
+
+    const ambient = window.AuraAmbientEngine.getState();
+    if (ambient) {
+      const chip = document.createElement("div");
+      chip.className = "timer-chip";
+      const timePart = ambient.endAt ? ` · ${formatRemaining(ambient.endAt - Date.now())}` : "";
+      chip.innerHTML = `<span></span><button aria-label="Parar som">×</button>`;
+      chip.querySelector("span").textContent = `${ambient.label}${timePart}`;
+      chip.querySelector("button").onclick = () => window.AuraAmbientEngine.stop(true);
+      els.statusPills.appendChild(chip);
+    }
+
     for (const t of activeTimers) {
       const chip = document.createElement("div");
       chip.className = "timer-chip";
-      chip.innerHTML = `<span></span><button aria-label="Cancelar">×</button>`;
+      chip.innerHTML = `<span></span><button aria-label="Cancelar timer">×</button>`;
       chip.querySelector("span").textContent = `${formatRemaining(t.endAt - Date.now())} · ${t.label}`;
       chip.querySelector("button").onclick = () => {
         activeTimers = activeTimers.filter(x => x.id !== t.id);
-        renderTimers();
+        renderPills();
       };
-      els.timersStrip.appendChild(chip);
+      els.statusPills.appendChild(chip);
     }
   }
 
+  window.AuraAmbientEngine.onChange(() => {
+    renderPills();
+    updateWakeLock();
+  });
+
   setInterval(() => {
-    if (!activeTimers.length) return;
+    if (!activeTimers.length && !window.AuraAmbientEngine.getState()) return;
     const now = Date.now();
     const expired = activeTimers.filter(t => t.endAt <= now);
     if (expired.length) {
       activeTimers = activeTimers.filter(t => t.endAt > now);
       for (const t of expired) {
         playChime("alarm");
-        setTimeout(() => speakNatural(`Atenção, o timer ${t.label} terminou.`), 1600);
+        if (ws && ws.readyState === WebSocket.OPEN && setupComplete) {
+          sendLiveText(`O timer "${t.label}" acabou de disparar. Avise o usuário de forma breve e simpática.`);
+        } else {
+          setState("standby", `timer "${t.label}" terminou`, "");
+        }
       }
     }
-    renderTimers();
+    renderPills();
   }, 1000);
 
-  // MARK: - Weather & Smart Home
+  // MARK: - PCM Audio Utilities (Downsample to 16 kHz Int16 & Play 24 kHz Int16)
+
+  function downsampleTo16kInt16(float32Data, inputSampleRate) {
+    if (inputSampleRate === 16000) {
+      const out = new Int16Array(float32Data.length);
+      for (let i = 0; i < float32Data.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32Data[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return out;
+    }
+    const ratio = inputSampleRate / 16000;
+    const newLen = Math.floor(float32Data.length / ratio);
+    const out = new Int16Array(newLen);
+    for (let i = 0; i < newLen; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(float32Data.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += float32Data[j];
+      const avg = end > start ? sum / (end - start) : 0;
+      const s = Math.max(-1, Math.min(1, avg));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    return out;
+  }
+
+  function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function clearAudioPlaybackQueue() {
+    for (const src of scheduledSources) {
+      try { src.stop(); } catch {}
+      try { src.disconnect(); } catch {}
+    }
+    scheduledSources = [];
+    nextPlayTime = 0;
+    clearTimeout(speakingEndTimer);
+    speakingEndTimer = null;
+    window.AuraAmbientEngine.setDucked(false);
+  }
+
+  function playPCM24kBase64(base64) {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+
+    const bin = atob(base64);
+    const len = bin.length;
+    const sampleCount = len / 2;
+    const audioBuffer = ctx.createBuffer(1, sampleCount, 24000);
+    const channel = audioBuffer.getChannelData(0);
+
+    let sumSq = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      const lo = bin.charCodeAt(i * 2);
+      const hi = bin.charCodeAt(i * 2 + 1);
+      let val = (hi << 8) | lo;
+      if (val >= 0x8000) val -= 0x10000;
+      const f = val / 32768;
+      channel[i] = f;
+      sumSq += f * f;
+    }
+
+    const rms = Math.sqrt(sumSq / Math.max(1, sampleCount));
+    els.voiceOrb.style.setProperty("--level", Math.min(1, rms * 5.5).toFixed(3));
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    if (nextPlayTime < now + 0.03) {
+      nextPlayTime = now + 0.04;
+    }
+    src.start(nextPlayTime);
+    nextPlayTime += audioBuffer.duration;
+    scheduledSources.push(src);
+
+    window.AuraAmbientEngine.setDucked(true);
+    if (state !== "speaking") {
+      setState("speaking");
+    }
+
+    src.onended = () => {
+      scheduledSources = scheduledSources.filter(s => s !== src);
+      if (scheduledSources.length === 0) {
+        clearTimeout(speakingEndTimer);
+        speakingEndTimer = setTimeout(() => {
+          if (scheduledSources.length === 0 && ws && ws.readyState === WebSocket.OPEN) {
+            window.AuraAmbientEngine.setDucked(false);
+            setState("listening", "ouvindo...", "toque para encerrar");
+          }
+        }, 260);
+      }
+    };
+  }
+
+  // MARK: - System Prompt & Tool Declarations (Complete Schemas!)
+
+  function buildSystemInstruction() {
+    const nowStr = new Date().toLocaleString("pt-BR", { dateStyle: "full", timeStyle: "short" });
+    const memory = window.AuraMemory.formatForPrompt();
+    const haList = haDevices.length
+      ? haDevices.slice(0, 30).map(d => `- ${d.id} (${d.name}): ${d.state}`).join("\n")
+      : "";
+
+    return `Você é Aura, uma assistente inteligente minimalista e calorosa rodando na caixinha JBL Go 2 do usuário.
+Fale sempre em português do Brasil de forma natural, humana, descontraída e objetiva (respostas curtas e gostosas de ouvir, sem listas longas).
+Data e hora atual: ${nowStr}. Cidade padrão: ${settings.city}.
+
+${memory}
+${haList ? `\nDispositivos Home Assistant:\n${haList}` : ""}
+
+Instruções especiais:
+- Quando o usuário disser "bom dia" ou pedir o briefing matinal: consulte o clima usando get_weather e use a busca do Google para trazer 2 ou 3 notícias importantes do dia em um resumo leve e rápido.
+- Quando o usuário pedir som ambiente (chuva, lareira, ruído branco, oceano, relaxante), com ou sem tempo para desligar, chame play_ambient_sound.
+- Quando o usuário pedir para tocar algo no Spotify, chame open_spotify.
+- Quando o usuário revelar o nome, preferências ou pedir para você lembrar algo, chame remember_fact.
+- Quando o usuário se despedir ("tchau Aura", "pode desligar", "encerrar"), despeça-se brevemente e chame end_session.`;
+  }
+
+  function buildToolsConfig() {
+    const declarations = [
+      {
+        name: "set_timer",
+        description: "Inicia um timer ou alarme regressivo em segundos.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            seconds: { type: "INTEGER", description: "Duração do timer em segundos." },
+            label: { type: "STRING", description: "Nome curto do timer (ex: café, macarrão)." }
+          },
+          required: ["seconds", "label"]
+        }
+      },
+      {
+        name: "cancel_timers",
+        description: "Cancela todos os timers ativos.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            confirm: { type: "BOOLEAN", description: "Sempre true para confirmar o cancelamento." }
+          },
+          required: ["confirm"]
+        }
+      },
+      {
+        name: "get_weather",
+        description: "Consulta a temperatura e condição climática atual de uma cidade.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            city: { type: "STRING", description: "Nome da cidade (use a cidade padrão se não informada)." }
+          },
+          required: ["city"]
+        }
+      },
+      {
+        name: "play_ambient_sound",
+        description: "Toca um som ambiente relaxante em loop na JBL Go 2, opcionalmente com sleep timer.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            sound: { type: "STRING", description: "Tipo de som: chuva, lareira, ruido_branco, oceano ou relaxante." },
+            duration_minutes: { type: "INTEGER", description: "Minutos até desligar automaticamente (0 para tocar sem limite)." }
+          },
+          required: ["sound", "duration_minutes"]
+        }
+      },
+      {
+        name: "stop_ambient_sound",
+        description: "Para o som ambiente que está tocando.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            confirm: { type: "BOOLEAN", description: "Sempre true." }
+          },
+          required: ["confirm"]
+        }
+      },
+      {
+        name: "open_spotify",
+        description: "Abre o Spotify no iPhone buscando uma música, artista ou playlist.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            query: { type: "STRING", description: "Nome da música, artista ou playlist para buscar no Spotify." }
+          },
+          required: ["query"]
+        }
+      },
+      {
+        name: "run_apple_shortcut",
+        description: "Executa um Atalho da Apple (Shortcuts) no iPhone pelo nome.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            name: { type: "STRING", description: "Nome exato do Atalho no app Atalhos do iPhone." }
+          },
+          required: ["name"]
+        }
+      },
+      {
+        name: "remember_fact",
+        description: "Salva uma informação pessoal ou preferência do usuário na memória permanente local.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            fact: { type: "STRING", description: "Fato curto para lembrar (ex: Gosta de jazz, Nome é Carlos)." }
+          },
+          required: ["fact"]
+        }
+      },
+      {
+        name: "forget_fact",
+        description: "Remove uma informação da memória local do usuário.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            query: { type: "STRING", description: "Palavra-chave do fato a remover." }
+          },
+          required: ["query"]
+        }
+      },
+      {
+        name: "end_session",
+        description: "Encerra a sessão de conversa em tempo real quando o usuário se despedir.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            confirm: { type: "BOOLEAN", description: "Sempre true." }
+          },
+          required: ["confirm"]
+        }
+      }
+    ];
+
+    if (settings.haUrl && settings.haToken) {
+      declarations.push({
+        name: "home_assistant_control",
+        description: "Controla um dispositivo no Home Assistant (luzes, tomadas, ventiladores, cenas).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            domain: { type: "STRING", description: "Domínio (light, switch, scene, etc)." },
+            service: { type: "STRING", description: "Serviço (turn_on, turn_off, toggle)." },
+            entity_id: { type: "STRING", description: "ID da entidade no Home Assistant." }
+          },
+          required: ["domain", "service", "entity_id"]
+        }
+      });
+    }
+
+    if (settings.webhooks.length > 0) {
+      declarations.push({
+        name: "trigger_webhook",
+        description: "Aciona um webhook HTTP local cadastrado nos ajustes.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            name: { type: "STRING", description: "Nome do webhook cadastrado." }
+          },
+          required: ["name"]
+        }
+      });
+    }
+
+    return [
+      { googleSearch: {} },
+      { functionDeclarations: declarations }
+    ];
+  }
+
+  // MARK: - Tool Execution
 
   async function fetchWeather(city) {
     const q = encodeURIComponent(city || settings.city || "São Paulo");
     const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${q}&count=1&language=pt&format=json`);
     const geo = await geoRes.json();
     const place = geo.results?.[0];
-    if (!place) throw new Error("Cidade não encontrada.");
+    if (!place) return "Cidade não encontrada.";
 
     const fcRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code&timezone=auto`);
     const fc = await fcRes.json();
     const c = fc.current;
-
     const codeMap = {
       0: "céu limpo", 1: "poucas nuvens", 2: "poucas nuvens", 3: "tempo nublado",
-      45: "neblina", 48: "neblina", 51: "garoa", 53: "garoa", 55: "garoa",
-      61: "chuva", 63: "chuva", 65: "chuva forte", 80: "pancadas de chuva",
-      81: "pancadas de chuva", 82: "pancadas de chuva", 95: "tempestade"
+      45: "neblina", 51: "garoa", 61: "chuva", 63: "chuva", 65: "chuva forte",
+      80: "pancadas de chuva", 95: "tempestade"
     };
     const desc = codeMap[c.weather_code] || "tempo estável";
-    return {
-      city: place.name,
-      summary: `Em ${place.name} faz ${Math.round(c.temperature_2m)} graus, sensação de ${Math.round(c.apparent_temperature)}, com ${desc}.`
+    return `${place.name}: ${Math.round(c.temperature_2m)}°C, sensação de ${Math.round(c.apparent_temperature)}°C, ${desc}.`;
+  }
+
+  async function executeToolCall(call) {
+    const args = call.args || {};
+    switch (call.name) {
+      case "set_timer": {
+        const secs = Math.max(1, Number(args.seconds) || 60);
+        const label = args.label || "timer";
+        activeTimers.push({ id: Date.now() + Math.random(), label, endAt: Date.now() + secs * 1000 });
+        renderPills();
+        return `Timer "${label}" iniciado por ${secs} segundos.`;
+      }
+      case "cancel_timers": {
+        const n = activeTimers.length;
+        activeTimers = [];
+        renderPills();
+        return n > 0 ? `${n} timer(s) cancelado(s).` : "Não havia timers ativos.";
+      }
+      case "get_weather": {
+        try {
+          return await fetchWeather(args.city || settings.city);
+        } catch {
+          return "Não foi possível consultar o clima agora.";
+        }
+      }
+      case "play_ambient_sound": {
+        const sound = window.AuraAmbientEngine.play(args.sound || "chuva", Number(args.duration_minutes) || 0, ensureAudioContext());
+        if (!sound) return "Não consegui iniciar o som ambiente.";
+        return args.duration_minutes > 0
+          ? `Tocando som de ${sound.label} por ${args.duration_minutes} minutos.`
+          : `Tocando som de ${sound.label}.`;
+      }
+      case "stop_ambient_sound": {
+        window.AuraAmbientEngine.stop(true);
+        return "Som ambiente desligado.";
+      }
+      case "open_spotify": {
+        const q = encodeURIComponent(args.query || "");
+        window.location.href = `spotify:search:${q}`;
+        return `Abrindo Spotify com a busca "${args.query}".`;
+      }
+      case "run_apple_shortcut": {
+        const n = encodeURIComponent(args.name || "");
+        window.location.href = `shortcuts://run-shortcut?name=${n}`;
+        return `Executando Atalho "${args.name}".`;
+      }
+      case "remember_fact": {
+        window.AuraMemory.remember(args.fact);
+        return `Salvo na memória: ${args.fact}`;
+      }
+      case "forget_fact": {
+        const removed = window.AuraMemory.forget(args.query);
+        return removed > 0 ? "Informação removida da memória." : "Não encontrei isso na memória.";
+      }
+      case "end_session": {
+        setTimeout(() => disconnectLiveSession(true), 2200);
+        return "Sessão será encerrada após sua despedida.";
+      }
+      case "home_assistant_control": {
+        const base = settings.haUrl.trim().replace(/\/+$/, "");
+        try {
+          const res = await fetch(`${base}/api/services/${args.domain}/${args.service}`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${settings.haToken.trim()}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ entity_id: args.entity_id })
+          });
+          return res.ok ? `Comando ${args.service} enviado para ${args.entity_id}.` : `Erro HTTP ${res.status}.`;
+        } catch (err) {
+          return `Erro Home Assistant: ${err.message}`;
+        }
+      }
+      case "trigger_webhook": {
+        const hook = settings.webhooks.find(h => h.name.toLowerCase().includes(String(args.name || "").toLowerCase()));
+        if (!hook) return "Webhook não encontrado.";
+        try {
+          await fetch(hook.url, { method: "POST", mode: "no-cors" });
+          return `Webhook "${hook.name}" acionado.`;
+        } catch {
+          return "Erro ao acionar webhook.";
+        }
+      }
+      default:
+        return "Ferramenta desconhecida.";
+    }
+  }
+
+  // MARK: - Gemini Live WebSocket Lifecycle
+
+  async function startLiveSession(modelOverride = null) {
+    const apiKey = settings.apiKey.trim();
+    if (!apiKey) {
+      setState("standby", "adicione sua chave do Gemini em •••", "toque no canto superior direito");
+      return;
+    }
+
+    const ctx = ensureAudioContext();
+    setState("wake", "conectando...", "");
+
+    // 1. Pede microfone primeiro (no fluxo do gesto do usuário)
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1
+        }
+      });
+    } catch {
+      setState("standby", "microfone bloqueado no Safari", "libere em Ajustes > Safari > Microfone");
+      return;
+    }
+
+    // 2. Abre WebSocket Gemini Live
+    const modelName = modelOverride || settings.liveModel || FALLBACK_MODELS[0];
+    setupComplete = false;
+    let transcriptAccumulator = "";
+
+    ws = new WebSocket(`${LIVE_ENDPOINT}?key=${encodeURIComponent(apiKey)}`);
+
+    ws.onopen = () => {
+      const setupMsg = {
+        setup: {
+          model: `models/${modelName}`,
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: settings.voice || "Aoede" }
+              }
+            }
+          },
+          outputAudioTranscription: {},
+          systemInstruction: {
+            parts: [{ text: buildSystemInstruction() }]
+          },
+          tools: buildToolsConfig()
+        }
+      };
+      ws.send(JSON.stringify(setupMsg));
+    };
+
+    ws.onmessage = async (event) => {
+      let textData = event.data;
+      if (textData instanceof Blob) {
+        textData = await textData.text();
+      }
+      let msg;
+      try {
+        msg = JSON.parse(textData);
+      } catch {
+        return;
+      }
+
+      if (msg.setupComplete) {
+        setupComplete = true;
+        playChime("connect");
+        startMicStreaming(ctx);
+        setState("listening", "ouvindo...", "pode falar · toque para encerrar");
+        return;
+      }
+
+      // Interrupção natural (barge-in): usuário falou enquanto Aura respondia
+      if (msg.serverContent?.interrupted) {
+        clearAudioPlaybackQueue();
+        transcriptAccumulator = "";
+        setState("listening", "ouvindo...", "pode falar");
+        return;
+      }
+
+      // Transcrição do que a Aura está falando (sussurro discreto abaixo do orb)
+      const outTrans = msg.serverContent?.outputTranscription?.text;
+      if (outTrans) {
+        transcriptAccumulator += outTrans;
+        els.whisperMain.textContent = transcriptAccumulator.trim();
+      }
+
+      // Chunks de áudio 24 kHz PCM da Aura
+      const parts = msg.serverContent?.modelTurn?.parts || [];
+      for (const part of parts) {
+        if (part.inlineData?.data && String(part.inlineData.mimeType || "").startsWith("audio/pcm")) {
+          playPCM24kBase64(part.inlineData.data);
+        }
+      }
+
+      if (msg.serverContent?.turnComplete) {
+        transcriptAccumulator = "";
+      }
+
+      // Function Calling (ferramentas em tempo real)
+      if (msg.toolCall?.functionCalls?.length) {
+        const responses = [];
+        for (const call of msg.toolCall.functionCalls) {
+          els.whisperSub.textContent = call.name.replace(/_/g, " ");
+          const result = await executeToolCall(call);
+          responses.push({
+            id: call.id,
+            name: call.name,
+            response: { result }
+          });
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      // onclose trata o feedback
+    };
+
+    ws.onclose = (ev) => {
+      const wasSetup = setupComplete;
+      cleanupLiveResources();
+
+      // Se o modelo selecionado não estiver disponível (1008), tenta o próximo fallback automaticamente
+      if (!wasSetup && ev.code === 1008 && activeModelIndex + 1 < FALLBACK_MODELS.length) {
+        activeModelIndex += 1;
+        const nextModel = FALLBACK_MODELS[activeModelIndex];
+        setState("wake", "tentando modelo alternativo...", nextModel);
+        startLiveSession(nextModel);
+        return;
+      }
+
+      if (ev.code !== 1000 && ev.code !== 1005) {
+        playChime("error");
+        setState("standby", "toque para conversar", `conexão encerrada (${ev.code})`);
+      } else {
+        setState("standby", "toque para conversar", "");
+      }
     };
   }
+
+  function startMicStreaming(ctx) {
+    if (!micStream || !ctx) return;
+    micSource = ctx.createMediaStreamSource(micStream);
+    // ScriptProcessorNode é suportado em 100% do Safari iOS sem precisar de Worklet externo
+    micProcessor = ctx.createScriptProcessor(4096, 1, 1);
+
+    micProcessor.onaudioprocess = (e) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN || !setupComplete) return;
+      const input = e.inputBuffer.getChannelData(0);
+
+      // Calcula RMS para animar o orb quando o usuário fala
+      let sum = 0;
+      for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+      const rms = Math.sqrt(sum / input.length);
+      if (state === "listening") {
+        els.voiceOrb.style.setProperty("--level", Math.min(1, rms * 6.5).toFixed(3));
+      }
+
+      const pcm16 = downsampleTo16kInt16(input, ctx.sampleRate);
+      const base64 = arrayBufferToBase64(pcm16.buffer);
+
+      ws.send(JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: "audio/pcm;rate=16000",
+            data: base64
+          }
+        }
+      }));
+    };
+
+    // Conecta a um nó silencioso para manter o processamento ativo sem eco local
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    micSource.connect(micProcessor);
+    micProcessor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+  }
+
+  function sendLiveText(text) {
+    if (ws && ws.readyState === WebSocket.OPEN && setupComplete) {
+      ws.send(JSON.stringify({
+        realtimeInput: { text }
+      }));
+    }
+  }
+
+  function cleanupLiveResources() {
+    setupComplete = false;
+    clearAudioPlaybackQueue();
+    if (micProcessor) {
+      try { micProcessor.disconnect(); } catch {}
+      micProcessor.onaudioprocess = null;
+      micProcessor = null;
+    }
+    if (micSource) {
+      try { micSource.disconnect(); } catch {}
+      micSource = null;
+    }
+    if (micStream) {
+      micStream.getTracks().forEach(t => t.stop());
+      micStream = null;
+    }
+    ws = null;
+  }
+
+  function disconnectLiveSession(playByeChime = true) {
+    if (playByeChime) playChime("disconnect");
+    if (ws) {
+      const socket = ws;
+      ws = null;
+      try { socket.close(1000, "user_end"); } catch {}
+    }
+    cleanupLiveResources();
+    setState("standby", "toque para conversar", "");
+  }
+
+  // MARK: - Home Assistant Sync
 
   async function syncHomeAssistant() {
     const base = settings.haUrl.trim().replace(/\/+$/, "");
     if (!base || !settings.haToken.trim()) {
-      els.haStatus.textContent = "Configure URL e Token.";
+      els.haStatus.textContent = "Informe URL e Token.";
       return;
     }
     els.haStatus.textContent = "Conectando...";
@@ -672,244 +853,12 @@
         .filter(i => allowed.has((i.entity_id || "").split(".")[0]))
         .map(i => ({
           id: i.entity_id,
-          domain: i.entity_id.split(".")[0],
           name: i.attributes?.friendly_name || i.entity_id,
           state: i.state
         }));
       els.haStatus.textContent = `${haDevices.length} dispositivos sincronizados.`;
     } catch (err) {
       els.haStatus.textContent = `Erro: ${err.message}`;
-    }
-  }
-
-  async function callHomeAssistant(domain, service, entityId) {
-    const base = settings.haUrl.trim().replace(/\/+$/, "");
-    if (!base || !settings.haToken.trim()) return "Home Assistant não configurado.";
-    try {
-      const res = await fetch(`${base}/api/services/${domain}/${service}`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${settings.haToken.trim()}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(entityId ? { entity_id: entityId } : {})
-      });
-      if (!res.ok) return `Erro HTTP ${res.status}.`;
-      return `${entityId} atualizado`;
-    } catch (err) {
-      return `Erro HA: ${err.message}`;
-    }
-  }
-
-  // MARK: - AI Brain (Audio Multimodal + Text)
-
-  function buildSystemPrompt() {
-    const nowStr = new Date().toLocaleString("pt-BR", { dateStyle: "full", timeStyle: "short" });
-    const haList = haDevices.length
-      ? haDevices.slice(0, 40).map(d => `- ${d.id} (${d.name}): ${d.state}`).join("\n")
-      : "Nenhum dispositivo Home Assistant.";
-    const hookList = settings.webhooks.length
-      ? settings.webhooks.map(h => `- ${h.name}`).join("\n")
-      : "Nenhum webhook.";
-
-    return `Você é Aura, uma assistente inteligente minimalista conectada à JBL Go 2, falando em português do Brasil.
-Suas respostas serão faladas em voz alta com voz humana: seja natural, simpática e curta (1 a 2 frases, sem markdown).
-Data e hora atual: ${nowStr}. Cidade padrão: ${settings.city}.
-
-Dispositivos Home Assistant:
-${haList}
-
-Webhooks locais:
-${hookList}
-
-SEMPRE responda em JSON válido com este formato:
-{
-  "transcript": "o que o usuário disse (se veio áudio)",
-  "reply": "texto curto e natural para falar",
-  "action": "none" | "set_timer" | "cancel_timers" | "get_weather" | "home_assistant" | "run_shortcut" | "trigger_webhook",
-  "params": {}
-}`;
-  }
-
-  async function callGemini({ text = null, audioBase64 = null, audioMime = "audio/mp4" }) {
-    const apiKey = settings.apiKey.trim();
-    const model = settings.model.trim() || "gemini-2.5-flash";
-    const systemPrompt = buildSystemPrompt();
-
-    const contents = history.slice(-6).map(h => ({
-      role: h.role === "assistant" ? "model" : "user",
-      parts: [{ text: h.text }]
-    }));
-
-    const userParts = [];
-    if (audioBase64) {
-      // Remove parâmetros extras como ";codecs=opus" que alguns endpoints rejeitam
-      const cleanMime = audioMime.split(";")[0] || "audio/mp4";
-      userParts.push({ inline_data: { mime_type: cleanMime, data: audioBase64 } });
-      userParts.push({ text: "Ouça o áudio do usuário em português do Brasil, transcreva em 'transcript' e responda no JSON especificado." });
-    } else {
-      userParts.push({ text });
-    }
-    contents.push({ role: "user", parts: userParts });
-
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: { temperature: 0.4, responseMimeType: "application/json" }
-      })
-    });
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-    const data = await res.json();
-    return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-  }
-
-  async function callOpenAIText(userText) {
-    const model = settings.model.trim() || "gpt-4o-mini";
-    const messages = [
-      { role: "system", content: buildSystemPrompt() },
-      ...history.slice(-6).map(h => ({ role: h.role, content: h.text })),
-      { role: "user", content: userText }
-    ];
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${settings.apiKey.trim()}`
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature: 0.4,
-        response_format: { type: "json_object" }
-      })
-    });
-    if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
-    const data = await res.json();
-    return data.choices?.[0]?.message?.content || "{}";
-  }
-
-  async function transcribeOpenAIAudio(blob, mime) {
-    const form = new FormData();
-    const ext = mime.includes("webm") ? "webm" : "m4a";
-    form.append("file", blob, `voice.${ext}`);
-    form.append("model", "whisper-1");
-    form.append("language", "pt");
-    const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${settings.apiKey.trim()}` },
-      body: form
-    });
-    if (!res.ok) throw new Error(`Whisper HTTP ${res.status}`);
-    const data = await res.json();
-    return (data.text || "").trim();
-  }
-
-  async function interpretAndRun(rawText) {
-    const clean = rawText.replace(/```json|```/g, "").trim();
-    let parsed;
-    try {
-      parsed = JSON.parse(clean);
-    } catch {
-      return { transcript: "", reply: clean, tool: "" };
-    }
-
-    const transcript = parsed.transcript || "";
-    const reply = parsed.reply || "Pronto.";
-    const action = parsed.action || "none";
-    const p = parsed.params || {};
-
-    if (action === "set_timer") {
-      const secs = Number(p.seconds) || 60;
-      addTimer(secs, p.label || "timer");
-      return { transcript, reply, tool: "" };
-    }
-    if (action === "cancel_timers") {
-      cancelAllTimers();
-      return { transcript, reply, tool: "" };
-    }
-    if (action === "get_weather") {
-      try {
-        const w = await fetchWeather(p.city || settings.city);
-        return { transcript, reply: w.summary, tool: w.city };
-      } catch {
-        return { transcript, reply: "Não consegui consultar o clima agora.", tool: "" };
-      }
-    }
-    if (action === "home_assistant") {
-      const info = await callHomeAssistant(p.domain || "homeassistant", p.service || "toggle", p.entity_id || "");
-      return { transcript, reply, tool: info };
-    }
-    if (action === "run_shortcut" && p.name) {
-      window.location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(p.name)}`;
-      return { transcript, reply, tool: p.name };
-    }
-    if (action === "trigger_webhook" && p.name) {
-      const hook = settings.webhooks.find(h => normalize(h.name).includes(normalize(p.name)));
-      if (!hook) return { transcript, reply: `Webhook ${p.name} não encontrado.`, tool: "" };
-      try {
-        await fetch(hook.url, { method: "POST", mode: "no-cors" });
-        return { transcript, reply, tool: hook.name };
-      } catch {
-        return { transcript, reply: `Falha ao acionar ${hook.name}.`, tool: "" };
-      }
-    }
-    return { transcript, reply, tool: "" };
-  }
-
-  async function processRecordedAudio(blob, mime) {
-    playChime("accepted");
-    setState("thinking", "entendendo...", "");
-
-    try {
-      let raw;
-      if (settings.provider === "openai") {
-        const spokenText = await transcribeOpenAIAudio(blob, mime);
-        if (!spokenText) {
-          setState("standby", "toque para falar", "não entendi o áudio");
-          return;
-        }
-        els.whisperMain.textContent = `“${spokenText}”`;
-        raw = await callOpenAIText(spokenText);
-      } else {
-        const base64 = await blobToBase64(blob);
-        raw = await callGemini({ audioBase64: base64, audioMime: mime });
-      }
-
-      const result = await interpretAndRun(raw);
-      if (result.transcript) {
-        history.push({ role: "user", text: result.transcript }, { role: "assistant", text: result.reply });
-        if (history.length > 12) history = history.slice(-12);
-      }
-      await speakNatural(result.reply, result.tool);
-    } catch (err) {
-      playChime("error");
-      setState("standby", "erro ao processar voz", err.message);
-    }
-  }
-
-  async function handleTextCommand(text) {
-    playChime("accepted");
-    setState("thinking", "pensando...", "");
-
-    if (!settings.apiKey.trim()) {
-      await speakNatural("Adicione sua chave do Gemini nos ajustes para conversar comigo.", "toque em •••");
-      return;
-    }
-
-    try {
-      const raw = settings.provider === "openai"
-        ? await callOpenAIText(text)
-        : await callGemini({ text });
-      const result = await interpretAndRun(raw);
-      history.push({ role: "user", text }, { role: "assistant", text: result.reply });
-      if (history.length > 12) history = history.slice(-12);
-      await speakNatural(result.reply, result.tool);
-    } catch (err) {
-      playChime("error");
-      setState("standby", "erro ao consultar IA", err.message);
     }
   }
 
@@ -932,74 +881,54 @@ SEMPRE responda em JSON válido com este formato:
     });
   }
 
+  function renderMemorySummary() {
+    const mem = window.AuraMemory.load();
+    els.setUserName.value = mem.userName;
+    els.memorySummary.textContent = mem.facts.length
+      ? `${mem.facts.length} memória(s): ${mem.facts.slice(-3).join(" · ")}`
+      : "Nenhuma memória salva ainda. Diga à Aura o que quer que ela lembre.";
+  }
+
   function openSettings() {
-    els.setProvider.value = settings.provider;
-    els.setModel.value = settings.model;
-    if (els.setVoice) els.setVoice.value = settings.voice || "Aoede";
     els.setApiKey.value = settings.apiKey;
-    els.setWakeWords.value = settings.wakeWordsRaw;
+    els.setLiveModel.value = settings.liveModel || defaultSettings.liveModel;
+    els.setVoice.value = settings.voice || "Aoede";
     els.setCity.value = settings.city;
-    els.setContinuous.checked = settings.continuous;
     els.setWakeLock.checked = settings.wakeLock;
     els.setHaUrl.value = settings.haUrl;
     els.setHaToken.value = settings.haToken;
     els.aiTestStatus.textContent = "";
+    renderMemorySummary();
     renderWebhooksSettings();
     els.settingsModal.classList.add("open");
   }
 
   function closeSettings() {
-    settings.provider = els.setProvider.value;
-    settings.model = els.setModel.value.trim() || (settings.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
-    if (els.setVoice) settings.voice = els.setVoice.value;
     settings.apiKey = els.setApiKey.value.trim();
-    settings.wakeWordsRaw = els.setWakeWords.value.trim() || defaultSettings.wakeWordsRaw;
+    settings.liveModel = els.setLiveModel.value;
+    settings.voice = els.setVoice.value;
     settings.city = els.setCity.value.trim() || "São Paulo";
-    settings.continuous = els.setContinuous.checked;
     settings.wakeLock = els.setWakeLock.checked;
     settings.haUrl = els.setHaUrl.value.trim();
     settings.haToken = els.setHaToken.value.trim();
     saveSettings();
+    window.AuraMemory.setUserName(els.setUserName.value.trim());
     els.settingsModal.classList.remove("open");
     updateWakeLock();
   }
 
-  els.setProvider.addEventListener("change", () => {
-    els.setModel.value = els.setProvider.value === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini";
-  });
-
   els.openSettingsBtn.onclick = openSettings;
   els.closeSettingsBtn.onclick = closeSettings;
 
-  els.testAiBtn.onclick = async () => {
-    closeSettings();
-    openSettings();
-    if (!settings.apiKey) {
-      els.aiTestStatus.textContent = "Cole sua chave do Google AI Studio primeiro.";
-      return;
-    }
-    els.aiTestStatus.textContent = "Testando...";
-    try {
-      const raw = settings.provider === "openai"
-        ? await callOpenAIText("Diga apenas: Aura conectada com sucesso!")
-        : await callGemini({ text: "Diga apenas: Aura conectada com sucesso!" });
-      const res = await interpretAndRun(raw);
-      els.aiTestStatus.textContent = `✓ ${res.reply}`;
-      els.aiTestStatus.style.color = "var(--green)";
-    } catch (err) {
-      els.aiTestStatus.textContent = `✕ ${err.message}`;
-      els.aiTestStatus.style.color = "var(--red)";
-    }
+  els.testAudioBtn.onclick = () => {
+    playChime("connect");
+    els.aiTestStatus.textContent = "✓ Sinal sonoro enviado para a JBL Go 2!";
+    els.aiTestStatus.style.color = "var(--green)";
   };
 
-  els.testAudioBtn.onclick = () => {
-    unlockIOSAudioSync();
-    settings.provider = els.setProvider.value;
-    if (els.setVoice) settings.voice = els.setVoice.value;
-    settings.apiKey = els.setApiKey.value.trim();
-    saveSettings();
-    els.settingsModal.classList.remove("open");
-    speakNatural("Olá! Eu sou a Aura. Agora minha voz está natural e pronta para conversar na sua JBL.");
+  els.clearMemoryBtn.onclick = () => {
+    window.AuraMemory.clearAll();
+    renderMemorySummary();
   };
 
   els.syncHaBtn.onclick = () => {
@@ -1020,21 +949,17 @@ SEMPRE responda em JSON válido com este formato:
     renderWebhooksSettings();
   };
 
-  // MARK: - Orb Tap & Keyboard Drawer
+  // MARK: - Orb Tap & Optional Text Drawer
 
   els.voiceOrb.onclick = () => {
-    unlockIOSAudioSync();
-    updateWakeLock();
     els.textForm.classList.remove("open");
+    ensureAudioContext();
+    activeModelIndex = 0;
 
-    if (state === "listening") {
-      // Toque novamente para enviar imediatamente
-      stopVoiceRecording();
-    } else if (state === "speaking") {
-      stopPlayback();
-      setState("standby", "toque para falar", "");
-    } else if (state === "standby") {
-      startVoiceRecording();
+    if (ws || state !== "standby") {
+      disconnectLiveSession(true);
+    } else {
+      startLiveSession();
     }
   };
 
@@ -1049,14 +974,25 @@ SEMPRE responda em JSON válido com este formato:
     if (!val) return;
     els.textInput.value = "";
     els.textForm.classList.remove("open");
-    unlockIOSAudioSync();
-    stopPlayback();
-    handleTextCommand(val);
-  };
+    ensureAudioContext();
 
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.getVoices();
-  }
+    if (ws && ws.readyState === WebSocket.OPEN && setupComplete) {
+      els.whisperMain.textContent = `“${val}”`;
+      sendLiveText(val);
+    } else {
+      // Inicia sessão Live e envia o texto assim que conectar
+      startLiveSession().then(() => {
+        const wait = setInterval(() => {
+          if (setupComplete && ws && ws.readyState === WebSocket.OPEN) {
+            clearInterval(wait);
+            sendLiveText(val);
+          } else if (!ws) {
+            clearInterval(wait);
+          }
+        }, 200);
+      });
+    }
+  };
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});

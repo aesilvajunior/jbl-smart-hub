@@ -407,7 +407,7 @@ final class SmartHubCoordinator: ObservableObject {
             let query = (args["query"] as? String) ?? ""
             let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
             if let url = URL(string: "spotify:search:\(encoded)") {
-                UIApplication.shared.open(url)
+                await UIApplication.shared.open(url)
             }
             return "Abrindo Spotify com a busca \(query)."
 

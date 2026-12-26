@@ -76,6 +76,12 @@ final class AppSettings: ObservableObject {
     @Published var liveVoice: String {
         didSet { defaults.set(liveVoice, forKey: "liveVoice") }
     }
+    @Published var audioMode: String {
+        didSet { defaults.set(audioMode, forKey: "audioMode") }
+    }
+    @Published var themePreference: String {
+        didSet { defaults.set(themePreference, forKey: "themePreference") }
+    }
     @Published var geminiAPIKey: String {
         didSet { KeychainHelper.save(geminiAPIKey, forKey: "geminiAPIKey") }
     }
@@ -142,6 +148,8 @@ final class AppSettings: ObservableObject {
         self.aiModel = defaults.string(forKey: "aiModel") ?? savedProvider.defaultModel
         self.liveModel = defaults.string(forKey: "liveModel") ?? "gemini-2.5-flash-native-audio-preview-12-2025"
         self.liveVoice = defaults.string(forKey: "liveVoice") ?? "Aoede"
+        self.audioMode = defaults.string(forKey: "audioMode") ?? "hd"
+        self.themePreference = defaults.string(forKey: "themePreference") ?? "auto"
         self.geminiAPIKey = KeychainHelper.load(forKey: "geminiAPIKey")
         self.openAIAPIKey = KeychainHelper.load(forKey: "openAIAPIKey")
         self.activationMode = defaults.string(forKey: "activationMode").flatMap(ActivationMode.init(rawValue:)) ?? .hybrid

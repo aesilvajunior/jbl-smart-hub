@@ -190,7 +190,11 @@ html, body {
 }
 
 .orb-button[data-state="listening"] .orb-sphere {
-  animation: listenPulse 1.15s ease-in-out infinite;
+  animation: none;
+  transform: scale(calc(1 + var(--level, 0) * 0.22));
+  box-shadow:
+    inset 0 0 28px rgba(255, 255, 255, 0.3),
+    0 0 calc(56px + var(--level, 0) * 65px) color-mix(in srgb, var(--c2) 55%, transparent);
 }
 
 .orb-button[data-state="listening"] .orb-ring {

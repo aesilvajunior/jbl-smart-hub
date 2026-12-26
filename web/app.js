@@ -6,10 +6,11 @@
   const defaultSettings = {
     provider: "gemini",
     model: "gemini-2.5-flash",
+    voice: "Aoede",
     apiKey: "",
     wakeWordsRaw: "aura, ei jbl, ok jbl, jarvis",
     city: "São Paulo",
-    continuous: !isIOS,
+    continuous: false,
     wakeLock: true,
     haUrl: "",
     haToken: "",
@@ -17,15 +18,26 @@
   };
 
   let settings = loadSettings();
-  let hubRunning = false;
-  let state = "standby"; // standby | wake | listening | thinking | speaking
-  let recognition = null;
-  let isCapturingCommand = false;
-  let commandBuffer = "";
-  let silenceTimer = null;
+  let state = "standby"; // standby | listening | thinking | speaking
   let wakeLockSentinel = null;
   let audioCtx = null;
-  let ttsUnlocked = false;
+  let playerUnlocked = false;
+  let ttsFallbackUnlocked = false;
+  let currentAudioURL = null;
+
+  // MediaRecorder + VAD state
+  let mediaStream = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recordedMimeType = "audio/mp4";
+  let vadFrameId = null;
+  let vadAnalyser = null;
+  let vadSource = null;
+  let speechDetected = false;
+  let lastSoundAt = 0;
+  let recordingStartAt = 0;
+  let maxRecordTimer = null;
+
   let activeTimers = [];
   let haDevices = [];
   let history = [];
@@ -39,11 +51,13 @@
     toggleKeyboardBtn: document.getElementById("toggleKeyboardBtn"),
     textForm: document.getElementById("textForm"),
     textInput: document.getElementById("textInput"),
+    auraPlayer: document.getElementById("auraPlayer"),
     openSettingsBtn: document.getElementById("openSettingsBtn"),
     closeSettingsBtn: document.getElementById("closeSettingsBtn"),
     settingsModal: document.getElementById("settingsModal"),
     setProvider: document.getElementById("setProvider"),
     setModel: document.getElementById("setModel"),
+    setVoice: document.getElementById("setVoice"),
     setApiKey: document.getElementById("setApiKey"),
     testAiBtn: document.getElementById("testAiBtn"),
     testAudioBtn: document.getElementById("testAudioBtn"),
@@ -75,13 +89,6 @@
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   }
 
-  function getWakeWords() {
-    return settings.wakeWordsRaw
-      .split(",")
-      .map(s => normalize(s))
-      .filter(Boolean);
-  }
-
   function normalize(str) {
     return (str || "")
       .normalize("NFD")
@@ -90,7 +97,29 @@
       .trim();
   }
 
-  // MARK: - iOS Safari Audio & TTS Unlock
+  // MARK: - iOS Safari Audio Unlock (HTMLAudioElement + AudioContext)
+
+  function makeSilentWavURL() {
+    const sampleRate = 8000;
+    const numSamples = 400; // 50ms
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, numSamples * 2, true);
+    return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+  }
 
   function ensureAudioContext() {
     if (!audioCtx) {
@@ -104,14 +133,27 @@
 
   function unlockIOSAudioSync() {
     ensureAudioContext();
-    if (!ttsUnlocked && "speechSynthesis" in window) {
+
+    // Desbloqueia o <audio> persistente sincronamente no toque (crucial no iOS Safari!)
+    if (!playerUnlocked && els.auraPlayer) {
+      const silentURL = makeSilentWavURL();
+      els.auraPlayer.src = silentURL;
+      els.auraPlayer.play()
+        .then(() => {
+          playerUnlocked = true;
+          URL.revokeObjectURL(silentURL);
+        })
+        .catch(() => {});
+    }
+
+    if (!ttsFallbackUnlocked && "speechSynthesis" in window) {
       try {
         const u = new SpeechSynthesisUtterance(" ");
         u.lang = "pt-BR";
         u.volume = 0;
         u.rate = 10;
         window.speechSynthesis.speak(u);
-        ttsUnlocked = true;
+        ttsFallbackUnlocked = true;
       } catch {}
     }
   }
@@ -158,7 +200,7 @@
 
   async function updateWakeLock() {
     try {
-      if (hubRunning && settings.wakeLock && "wakeLock" in navigator) {
+      if (settings.wakeLock && "wakeLock" in navigator) {
         if (!wakeLockSentinel) {
           wakeLockSentinel = await navigator.wakeLock.request("screen");
           wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
@@ -171,225 +213,362 @@
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && hubRunning) {
-      updateWakeLock();
-    }
+    if (document.visibilityState === "visible") updateWakeLock();
   });
 
-  // MARK: - Minimal UI State
+  // MARK: - UI State
 
   function setState(newState, mainText, subText = "") {
     state = newState;
     els.voiceOrb.dataset.state = newState;
-    els.statusDot.classList.toggle("active", hubRunning || newState !== "standby");
+    els.statusDot.classList.toggle("active", newState !== "standby");
+    if (newState !== "listening") {
+      els.voiceOrb.style.setProperty("--level", "0");
+    }
     if (mainText !== undefined) els.whisperMain.textContent = mainText;
     if (subText !== undefined) els.whisperSub.textContent = subText;
   }
 
-  // MARK: - Speech Recognition (iOS Safari Safe)
+  // MARK: - Reliable iOS Voice Capture (MediaRecorder + Real-Time VAD)
 
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-  function stopRecognition(useStop = false) {
-    clearTimeout(silenceTimer);
-    silenceTimer = null;
-    if (recognition) {
-      const r = recognition;
-      recognition = null;
-      r.onend = null;
-      r.onerror = null;
-      r.onresult = null;
-      try {
-        if (useStop) r.stop();
-        else r.abort();
-      } catch {}
+  function pickRecorderMimeType() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const candidates = [
+      "audio/mp4",
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/ogg;codecs=opus"
+    ];
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
     }
+    return "";
   }
 
-  function startRecognition(captureMode) {
-    stopRecognition(false);
+  function cleanupMic() {
+    cancelAnimationFrame(vadFrameId);
+    vadFrameId = null;
+    clearTimeout(maxRecordTimer);
+    maxRecordTimer = null;
 
-    if (!SpeechRecognition) {
-      setState("standby", "voz indisponível neste navegador", "use o ícone de teclado abaixo");
+    if (vadSource) {
+      try { vadSource.disconnect(); } catch {}
+      vadSource = null;
+    }
+    vadAnalyser = null;
+
+    if (mediaStream) {
+      mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null;
+    }
+    els.voiceOrb.style.setProperty("--level", "0");
+  }
+
+  async function startVoiceRecording() {
+    stopPlayback();
+
+    if (!settings.apiKey.trim()) {
+      setState("standby", "adicione sua chave do Gemini em •••", "necessária para voz natural");
       return;
     }
 
-    isCapturingCommand = captureMode;
-    commandBuffer = "";
-
-    const rec = new SpeechRecognition();
-    rec.lang = "pt-BR";
-    rec.interimResults = true;
-    rec.continuous = captureMode ? !isIOS : true;
-    rec.maxAlternatives = 1;
-    recognition = rec;
-
-    if (captureMode) {
-      setState("listening", "ouvindo...", "");
-      scheduleSilenceFinish(6500);
-    } else {
-      const firstWake = getWakeWords()[0] || "aura";
-      setState("wake", `diga “${firstWake}”`, "ou toque no orb");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setState("standby", "microfone indisponível neste navegador", "abra pelo Safari em HTTPS");
+      return;
     }
 
-    rec.onresult = (event) => {
-      let fullText = "";
-      for (let i = 0; i < event.results.length; i++) {
-        fullText += event.results[i][0].transcript + " ";
-      }
-      const cleaned = fullText.trim();
-      if (!cleaned) return;
+    setState("listening", "ouvindo...", "toque no orb para enviar");
+    playChime("wake");
 
-      if (!isCapturingCommand) {
-        const norm = normalize(cleaned);
-        for (const wake of getWakeWords()) {
-          const idx = norm.indexOf(wake);
-          if (idx !== -1) {
-            playChime("wake");
-            const remainder = norm.slice(idx + wake.length).trim();
-            isCapturingCommand = true;
-            commandBuffer = remainder;
-            setState("listening", remainder ? `“${remainder}”` : "ouvindo...", "");
-            scheduleSilenceFinish(remainder ? 2000 : 4500);
-            return;
-          }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
         }
-      } else {
-        commandBuffer = cleaned;
-        els.whisperMain.textContent = `“${cleaned}”`;
-        const lastResult = event.results[event.results.length - 1];
-        scheduleSilenceFinish(lastResult && lastResult.isFinal ? 700 : 1900);
-      }
+      });
+    } catch (err) {
+      setState("standby", "permissão de microfone negada", "libere em Ajustes > Safari > Microfone");
+      return;
+    }
+
+    recordedChunks = [];
+    recordedMimeType = pickRecorderMimeType();
+
+    try {
+      mediaRecorder = recordedMimeType
+        ? new MediaRecorder(mediaStream, { mimeType: recordedMimeType })
+        : new MediaRecorder(mediaStream);
+    } catch {
+      mediaRecorder = new MediaRecorder(mediaStream);
+    }
+
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
     };
 
-    rec.onerror = (e) => {
-      const errCode = e.error || "";
-      if (errCode === "not-allowed" || errCode === "service-not-allowed") {
-        hubRunning = false;
-        stopRecognition(false);
-        setState("standby", "microfone bloqueado no Safari", "ajuste em privacidade");
-      } else if (errCode === "no-speech") {
-        if (isCapturingCommand) {
-          setState("standby", "toque para falar", "");
-        }
-      } else if (errCode && errCode !== "aborted") {
-        setState("standby", "toque para falar", errCode);
+    mediaRecorder.onstop = () => {
+      const mime = (mediaRecorder && mediaRecorder.mimeType) || recordedMimeType || "audio/mp4";
+      const blob = new Blob(recordedChunks, { type: mime });
+      cleanupMic();
+
+      if (blob.size < 1200) {
+        setState("standby", "toque para falar", "não ouvi áudio suficiente");
+        return;
       }
+      processRecordedAudio(blob, mime);
     };
 
-    rec.onend = () => {
-      if (recognition !== rec) return;
-      if (isCapturingCommand && commandBuffer.trim()) {
-        finishCommandCapture();
-      } else if (isCapturingCommand) {
-        isCapturingCommand = false;
-        resumeIdle();
-      } else if (hubRunning && settings.continuous && state !== "thinking" && state !== "speaking") {
-        setTimeout(() => {
-          if (hubRunning && state !== "thinking" && state !== "speaking") {
-            startRecognition(false);
+    // Analisador em tempo real para animar o orb + detectar silêncio automático
+    ensureAudioContext();
+    if (audioCtx) {
+      vadSource = audioCtx.createMediaStreamSource(mediaStream);
+      vadAnalyser = audioCtx.createAnalyser();
+      vadAnalyser.fftSize = 512;
+      vadSource.connect(vadAnalyser);
+    }
+
+    speechDetected = false;
+    recordingStartAt = Date.now();
+    lastSoundAt = Date.now();
+    mediaRecorder.start(250);
+
+    // Limite máximo de 15 segundos por comando
+    maxRecordTimer = setTimeout(() => stopVoiceRecording(), 15000);
+
+    monitorAudioLevel();
+  }
+
+  function monitorAudioLevel() {
+    if (!vadAnalyser || state !== "listening") return;
+    const data = new Uint8Array(vadAnalyser.fftSize);
+    vadAnalyser.getByteTimeDomainData(data);
+
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) {
+      const v = (data[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / data.length);
+    const visualLevel = Math.min(1, rms * 6.5);
+    els.voiceOrb.style.setProperty("--level", visualLevel.toFixed(3));
+
+    const now = Date.now();
+    if (rms > 0.025) {
+      speechDetected = true;
+      lastSoundAt = now;
+      els.whisperSub.textContent = "captando voz...";
+    } else if (speechDetected && now - lastSoundAt > 1600 && now - recordingStartAt > 1200) {
+      // Usuário terminou de falar -> envia automaticamente!
+      stopVoiceRecording();
+      return;
+    }
+
+    vadFrameId = requestAnimationFrame(monitorAudioLevel);
+  }
+
+  function stopVoiceRecording() {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      try {
+        mediaRecorder.stop();
+      } catch {
+        cleanupMic();
+        setState("standby", "toque para falar", "");
+      }
+    } else {
+      cleanupMic();
+    }
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // MARK: - Natural Neural TTS (Gemini 2.5 Flash TTS / OpenAI TTS + Fallback)
+
+  function stopPlayback() {
+    if (els.auraPlayer) {
+      els.auraPlayer.pause();
+      els.auraPlayer.currentTime = 0;
+    }
+    if (currentAudioURL) {
+      URL.revokeObjectURL(currentAudioURL);
+      currentAudioURL = null;
+    }
+    window.speechSynthesis?.cancel();
+  }
+
+  function pcmBase64ToWavBlob(base64PCM, sampleRate = 24000) {
+    const bin = atob(base64PCM);
+    const pcmLen = bin.length;
+    const buffer = new ArrayBuffer(44 + pcmLen);
+    const view = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + pcmLen, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // Mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, pcmLen, true);
+
+    for (let i = 0; i < pcmLen; i++) {
+      bytes[44 + i] = bin.charCodeAt(i);
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  async function synthesizeGeminiNeuralTTS(text) {
+    const apiKey = settings.apiKey.trim();
+    const voiceName = settings.voice || "Aoede";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: `Fale em português do Brasil de forma natural, calorosa, fluida e humana: ${text}` }
+            ]
           }
-        }, 500);
-      } else if (!hubRunning) {
+        ],
+        generationConfig: {
+          temperature: 1.0,
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName }
+            }
+          }
+        }
+      })
+    });
+
+    if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+    const data = await res.json();
+    const inline = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    if (!inline?.data) throw new Error("Áudio vazio do Gemini TTS");
+    return pcmBase64ToWavBlob(inline.data, 24000);
+  }
+
+  async function synthesizeOpenAITTS(text) {
+    const res = await fetch("https://api.openai.com/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${settings.apiKey.trim()}`
+      },
+      body: JSON.stringify({
+        model: "tts-1",
+        voice: "nova",
+        input: text
+      })
+    });
+    if (!res.ok) throw new Error(`OpenAI TTS HTTP ${res.status}`);
+    return await res.blob();
+  }
+
+  function playBlobOnJBL(blob, onDone) {
+    stopPlayback();
+    currentAudioURL = URL.createObjectURL(blob);
+    els.auraPlayer.src = currentAudioURL;
+    els.auraPlayer.volume = 1.0;
+
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      onDone?.();
+    };
+
+    els.auraPlayer.onended = done;
+    els.auraPlayer.onerror = done;
+
+    // Pausa curta no iOS para garantir retorno HFP -> A2DP de alta qualidade na JBL Go 2
+    const delay = isIOS ? 250 : 20;
+    setTimeout(() => {
+      els.auraPlayer.play().catch(() => {
+        // Se Safari bloquear autoplay por algum motivo, cai para speechSynthesis
+        done();
+      });
+    }, delay);
+  }
+
+  function speakFallbackRobot(text, onDone) {
+    if (!("speechSynthesis" in window)) {
+      onDone?.();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = "pt-BR";
+    utter.rate = 1.02;
+    const voices = window.speechSynthesis.getVoices();
+    const pt = voices.find(v => v.lang.toLowerCase().startsWith("pt-br") && /luciana|fernanda|google|enhanced/i.test(v.name)) ||
+      voices.find(v => v.lang.toLowerCase().startsWith("pt"));
+    if (pt) utter.voice = pt;
+
+    let finished = false;
+    const done = () => { if (!finished) { finished = true; onDone?.(); } };
+    utter.onend = done;
+    utter.onerror = done;
+    window.speechSynthesis.speak(utter);
+    setTimeout(done, Math.max(4500, text.length * 120));
+  }
+
+  async function speakNatural(text, subNote = "") {
+    const clean = (text || "").replace(/[*#`]/g, "").trim();
+    if (!clean) {
+      setState("standby", "toque para falar", "");
+      return;
+    }
+
+    const onFinished = () => {
+      if (state === "speaking") {
         setState("standby", "toque para falar", "");
       }
     };
 
-    try {
-      rec.start();
-    } catch {
-      setState("standby", "toque para falar", "");
-    }
-  }
-
-  function scheduleSilenceFinish(ms) {
-    clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => finishCommandCapture(), ms);
-  }
-
-  function finishCommandCapture() {
-    if (!isCapturingCommand) return;
-    const text = commandBuffer.trim();
-    isCapturingCommand = false;
-    stopRecognition(true);
-
-    if (!text) {
-      playChime("error");
-      resumeIdle();
-      return;
-    }
-    handleCommand(text);
-  }
-
-  function startCommandCapture() {
-    unlockIOSAudioSync();
-    window.speechSynthesis?.cancel();
-    if (!hubRunning) {
-      hubRunning = true;
-      updateWakeLock();
-      if (settings.haUrl && settings.haToken) syncHomeAssistant();
-    }
-    startRecognition(true);
-  }
-
-  function interruptAll() {
-    window.speechSynthesis?.cancel();
-    stopRecognition(false);
-    resumeIdle();
-  }
-
-  function resumeIdle() {
-    if (!hubRunning) {
-      setState("standby", "toque para falar", "");
-      return;
-    }
-    if (settings.continuous) {
-      startRecognition(false);
-    } else {
-      stopRecognition(false);
-      setState("standby", "toque para falar", "");
-    }
-  }
-
-  // MARK: - Speech Synthesis (TTS)
-
-  function speak(text, onDone) {
-    const clean = (text || "").replace(/[*#`]/g, "").trim();
-    if (!clean || !("speechSynthesis" in window)) {
-      onDone?.();
-      return;
+    // Usa voz neural natural se houver chave de API
+    if (settings.apiKey.trim()) {
+      setState("thinking", clean, "gerando voz natural...");
+      try {
+        const audioBlob = settings.provider === "openai"
+          ? await synthesizeOpenAITTS(clean)
+          : await synthesizeGeminiNeuralTTS(clean);
+        setState("speaking", clean, subNote);
+        playBlobOnJBL(audioBlob, onFinished);
+        return;
+      } catch (err) {
+        // Fallback silencioso para speechSynthesis se TTS neural falhar/429
+        setState("speaking", clean, subNote || "voz local (fallback)");
+        speakFallbackRobot(clean, onFinished);
+        return;
+      }
     }
 
-    stopRecognition(true);
-    setState("speaking", clean, "");
-
-    const delay = isIOS ? 350 : 50;
-    setTimeout(() => {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(clean);
-      utter.lang = "pt-BR";
-      utter.rate = 1.02;
-      utter.volume = 1.0;
-
-      const voices = window.speechSynthesis.getVoices();
-      const ptVoice =
-        voices.find(v => v.lang.toLowerCase().startsWith("pt-br") && /luciana|fernanda|google|enhanced/i.test(v.name)) ||
-        voices.find(v => v.lang.toLowerCase().startsWith("pt"));
-      if (ptVoice) utter.voice = ptVoice;
-
-      let finished = false;
-      const done = () => {
-        if (finished) return;
-        finished = true;
-        onDone?.();
-      };
-
-      utter.onend = done;
-      utter.onerror = done;
-      window.speechSynthesis.speak(utter);
-
-      setTimeout(done, Math.max(4500, clean.length * 120));
-    }, delay);
+    setState("speaking", clean, subNote);
+    speakFallbackRobot(clean, onFinished);
   }
 
   // MARK: - Timers
@@ -425,7 +604,7 @@
     for (const t of activeTimers) {
       const chip = document.createElement("div");
       chip.className = "timer-chip";
-      chip.innerHTML = `<span>${formatRemaining(t.endAt - Date.now())} · </span><button aria-label="Cancelar">×</button>`;
+      chip.innerHTML = `<span></span><button aria-label="Cancelar">×</button>`;
       chip.querySelector("span").textContent = `${formatRemaining(t.endAt - Date.now())} · ${t.label}`;
       chip.querySelector("button").onclick = () => {
         activeTimers = activeTimers.filter(x => x.id !== t.id);
@@ -443,14 +622,13 @@
       activeTimers = activeTimers.filter(t => t.endAt > now);
       for (const t of expired) {
         playChime("alarm");
-        const msg = `O timer ${t.label} terminou.`;
-        setTimeout(() => speak(msg, resumeIdle), 1600);
+        setTimeout(() => speakNatural(`Atenção, o timer ${t.label} terminou.`), 1600);
       }
     }
     renderTimers();
   }, 1000);
 
-  // MARK: - Weather
+  // MARK: - Weather & Smart Home
 
   async function fetchWeather(city) {
     const q = encodeURIComponent(city || settings.city || "São Paulo");
@@ -472,11 +650,9 @@
     const desc = codeMap[c.weather_code] || "tempo estável";
     return {
       city: place.name,
-      summary: `Em ${place.name} faz ${Math.round(c.temperature_2m)} graus, sensação de ${Math.round(c.apparent_temperature)}, ${desc}.`
+      summary: `Em ${place.name} faz ${Math.round(c.temperature_2m)} graus, sensação de ${Math.round(c.apparent_temperature)}, com ${desc}.`
     };
   }
-
-  // MARK: - Home Assistant
 
   async function syncHomeAssistant() {
     const base = settings.haUrl.trim().replace(/\/+$/, "");
@@ -525,68 +701,7 @@
     }
   }
 
-  // MARK: - Assistant Brain
-
-  function extractSeconds(text) {
-    const re = /(\d+)\s*(hora|horas|minuto|minutos|min|segundo|segundos|seg)/g;
-    let total = 0;
-    let m;
-    while ((m = re.exec(text)) !== null) {
-      const val = parseInt(m[1], 10);
-      const unit = m[2];
-      if (unit.startsWith("hora")) total += val * 3600;
-      else if (unit.startsWith("min")) total += val * 60;
-      else total += val;
-    }
-    return total > 0 ? total : null;
-  }
-
-  function formatSpokenDuration(secs) {
-    if (secs >= 3600) {
-      const h = Math.floor(secs / 3600);
-      const m = Math.floor((secs % 3600) / 60);
-      return m > 0 ? `${h} hora(s) e ${m} minuto(s)` : `${h} hora(s)`;
-    }
-    if (secs >= 60) {
-      const m = Math.floor(secs / 60);
-      const s = secs % 60;
-      return s > 0 ? `${m} minuto(s) e ${s} segundo(s)` : `${m} minuto(s)`;
-    }
-    return `${secs} segundo(s)`;
-  }
-
-  async function tryLocalIntent(text) {
-    const norm = normalize(text);
-
-    if (norm.includes("que horas") || norm === "horas" || norm.includes("horario atual")) {
-      const now = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-      return { reply: `Agora são ${now}.`, tool: "" };
-    }
-
-    if (norm.includes("cancelar timer") || norm.includes("cancela o timer") || norm.includes("parar timer")) {
-      const n = cancelAllTimers();
-      return { reply: n > 0 ? `Cancelei ${n} timer.` : "Nenhum timer ativo.", tool: "" };
-    }
-
-    if (norm.includes("timer") || norm.includes("temporizador") || norm.includes("cronometro")) {
-      const secs = extractSeconds(norm);
-      if (secs) {
-        addTimer(secs, "timer");
-        return { reply: `Timer de ${formatSpokenDuration(secs)} iniciado.`, tool: "" };
-      }
-    }
-
-    if (!settings.apiKey.trim() && (norm.includes("clima") || norm.includes("tempo") || norm.includes("temperatura"))) {
-      try {
-        const w = await fetchWeather(settings.city);
-        return { reply: w.summary, tool: w.city };
-      } catch {
-        return { reply: "Não consegui consultar o clima agora.", tool: "" };
-      }
-    }
-
-    return null;
-  }
+  // MARK: - AI Brain (Audio Multimodal + Text)
 
   function buildSystemPrompt() {
     const nowStr = new Date().toLocaleString("pt-BR", { dateStyle: "full", timeStyle: "short" });
@@ -597,8 +712,8 @@
       ? settings.webhooks.map(h => `- ${h.name}`).join("\n")
       : "Nenhum webhook.";
 
-    return `Você é Aura, uma assistente inteligente minimalista conectada à JBL Go 2, respondendo em português do Brasil.
-Suas respostas serão faladas em voz alta: seja natural, calma e concisa (1 a 2 frases curtas, sem markdown).
+    return `Você é Aura, uma assistente inteligente minimalista conectada à JBL Go 2, falando em português do Brasil.
+Suas respostas serão faladas em voz alta com voz humana: seja natural, simpática e curta (1 a 2 frases, sem markdown).
 Data e hora atual: ${nowStr}. Cidade padrão: ${settings.city}.
 
 Dispositivos Home Assistant:
@@ -607,62 +722,89 @@ ${haList}
 Webhooks locais:
 ${hookList}
 
-SEMPRE responda em JSON válido:
+SEMPRE responda em JSON válido com este formato:
 {
-  "reply": "texto curto para falar",
+  "transcript": "o que o usuário disse (se veio áudio)",
+  "reply": "texto curto e natural para falar",
   "action": "none" | "set_timer" | "cancel_timers" | "get_weather" | "home_assistant" | "run_shortcut" | "trigger_webhook",
   "params": {}
 }`;
   }
 
-  async function callAI(userText) {
-    const systemPrompt = buildSystemPrompt();
+  async function callGemini({ text = null, audioBase64 = null, audioMime = "audio/mp4" }) {
     const apiKey = settings.apiKey.trim();
+    const model = settings.model.trim() || "gemini-2.5-flash";
+    const systemPrompt = buildSystemPrompt();
 
-    if (settings.provider === "gemini") {
-      const model = settings.model.trim() || "gemini-2.5-flash";
-      const contents = history.slice(-6).map(h => ({
-        role: h.role === "assistant" ? "model" : "user",
-        parts: [{ text: h.text }]
-      }));
-      contents.push({ role: "user", parts: [{ text: userText }] });
+    const contents = history.slice(-6).map(h => ({
+      role: h.role === "assistant" ? "model" : "user",
+      parts: [{ text: h.text }]
+    }));
 
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          generationConfig: { temperature: 0.4, responseMimeType: "application/json" }
-        })
-      });
-      if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-      const data = await res.json();
-      return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const userParts = [];
+    if (audioBase64) {
+      // Remove parâmetros extras como ";codecs=opus" que alguns endpoints rejeitam
+      const cleanMime = audioMime.split(";")[0] || "audio/mp4";
+      userParts.push({ inline_data: { mime_type: cleanMime, data: audioBase64 } });
+      userParts.push({ text: "Ouça o áudio do usuário em português do Brasil, transcreva em 'transcript' e responda no JSON especificado." });
     } else {
-      const model = settings.model.trim() || "gpt-4o-mini";
-      const messages = [
-        { role: "system", content: systemPrompt },
-        ...history.slice(-6).map(h => ({ role: h.role, content: h.text })),
-        { role: "user", content: userText }
-      ];
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature: 0.4,
-          response_format: { type: "json_object" }
-        })
-      });
-      if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
-      const data = await res.json();
-      return data.choices?.[0]?.message?.content || "{}";
+      userParts.push({ text });
     }
+    contents.push({ role: "user", parts: userParts });
+
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { temperature: 0.4, responseMimeType: "application/json" }
+      })
+    });
+    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+    const data = await res.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+  }
+
+  async function callOpenAIText(userText) {
+    const model = settings.model.trim() || "gpt-4o-mini";
+    const messages = [
+      { role: "system", content: buildSystemPrompt() },
+      ...history.slice(-6).map(h => ({ role: h.role, content: h.text })),
+      { role: "user", content: userText }
+    ];
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${settings.apiKey.trim()}`
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.4,
+        response_format: { type: "json_object" }
+      })
+    });
+    if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
+    const data = await res.json();
+    return data.choices?.[0]?.message?.content || "{}";
+  }
+
+  async function transcribeOpenAIAudio(blob, mime) {
+    const form = new FormData();
+    const ext = mime.includes("webm") ? "webm" : "m4a";
+    form.append("file", blob, `voice.${ext}`);
+    form.append("model", "whisper-1");
+    form.append("language", "pt");
+    const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${settings.apiKey.trim()}` },
+      body: form
+    });
+    if (!res.ok) throw new Error(`Whisper HTTP ${res.status}`);
+    const data = await res.json();
+    return (data.text || "").trim();
   }
 
   async function interpretAndRun(rawText) {
@@ -671,9 +813,10 @@ SEMPRE responda em JSON válido:
     try {
       parsed = JSON.parse(clean);
     } catch {
-      return { reply: clean, tool: "" };
+      return { transcript: "", reply: clean, tool: "" };
     }
 
+    const transcript = parsed.transcript || "";
     const reply = parsed.reply || "Pronto.";
     const action = parsed.action || "none";
     const p = parsed.params || {};
@@ -681,69 +824,93 @@ SEMPRE responda em JSON válido:
     if (action === "set_timer") {
       const secs = Number(p.seconds) || 60;
       addTimer(secs, p.label || "timer");
-      return { reply, tool: "" };
+      return { transcript, reply, tool: "" };
     }
     if (action === "cancel_timers") {
       cancelAllTimers();
-      return { reply, tool: "" };
+      return { transcript, reply, tool: "" };
     }
     if (action === "get_weather") {
       try {
         const w = await fetchWeather(p.city || settings.city);
-        return { reply: w.summary, tool: w.city };
+        return { transcript, reply: w.summary, tool: w.city };
       } catch {
-        return { reply: "Não consegui consultar o clima.", tool: "" };
+        return { transcript, reply: "Não consegui consultar o clima agora.", tool: "" };
       }
     }
     if (action === "home_assistant") {
       const info = await callHomeAssistant(p.domain || "homeassistant", p.service || "toggle", p.entity_id || "");
-      return { reply, tool: info };
+      return { transcript, reply, tool: info };
     }
     if (action === "run_shortcut" && p.name) {
       window.location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(p.name)}`;
-      return { reply, tool: p.name };
+      return { transcript, reply, tool: p.name };
     }
     if (action === "trigger_webhook" && p.name) {
       const hook = settings.webhooks.find(h => normalize(h.name).includes(normalize(p.name)));
-      if (!hook) return { reply: `Webhook ${p.name} não encontrado.`, tool: "" };
+      if (!hook) return { transcript, reply: `Webhook ${p.name} não encontrado.`, tool: "" };
       try {
         await fetch(hook.url, { method: "POST", mode: "no-cors" });
-        return { reply, tool: hook.name };
+        return { transcript, reply, tool: hook.name };
       } catch {
-        return { reply: `Falha ao acionar ${hook.name}.`, tool: "" };
+        return { transcript, reply: `Falha ao acionar ${hook.name}.`, tool: "" };
       }
     }
-    return { reply, tool: "" };
+    return { transcript, reply, tool: "" };
   }
 
-  async function handleCommand(text) {
+  async function processRecordedAudio(blob, mime) {
+    playChime("accepted");
+    setState("thinking", "entendendo...", "");
+
+    try {
+      let raw;
+      if (settings.provider === "openai") {
+        const spokenText = await transcribeOpenAIAudio(blob, mime);
+        if (!spokenText) {
+          setState("standby", "toque para falar", "não entendi o áudio");
+          return;
+        }
+        els.whisperMain.textContent = `“${spokenText}”`;
+        raw = await callOpenAIText(spokenText);
+      } else {
+        const base64 = await blobToBase64(blob);
+        raw = await callGemini({ audioBase64: base64, audioMime: mime });
+      }
+
+      const result = await interpretAndRun(raw);
+      if (result.transcript) {
+        history.push({ role: "user", text: result.transcript }, { role: "assistant", text: result.reply });
+        if (history.length > 12) history = history.slice(-12);
+      }
+      await speakNatural(result.reply, result.tool);
+    } catch (err) {
+      playChime("error");
+      setState("standby", "erro ao processar voz", err.message);
+    }
+  }
+
+  async function handleTextCommand(text) {
     playChime("accepted");
     setState("thinking", "pensando...", "");
 
-    let result = await tryLocalIntent(text);
-    if (!result) {
-      if (!settings.apiKey.trim()) {
-        result = {
-          reply: "Adicione sua chave do Gemini nos ajustes para conversar comigo.",
-          tool: "toque em ••• no topo"
-        };
-      } else {
-        try {
-          const raw = await callAI(text);
-          result = await interpretAndRun(raw);
-          history.push({ role: "user", text }, { role: "assistant", text: result.reply });
-          if (history.length > 12) history = history.slice(-12);
-        } catch (err) {
-          result = {
-            reply: "Não consegui falar com a inteligência artificial agora.",
-            tool: err.message
-          };
-        }
-      }
+    if (!settings.apiKey.trim()) {
+      await speakNatural("Adicione sua chave do Gemini nos ajustes para conversar comigo.", "toque em •••");
+      return;
     }
 
-    if (result.tool) els.whisperSub.textContent = result.tool;
-    speak(result.reply, resumeIdle);
+    try {
+      const raw = settings.provider === "openai"
+        ? await callOpenAIText(text)
+        : await callGemini({ text });
+      const result = await interpretAndRun(raw);
+      history.push({ role: "user", text }, { role: "assistant", text: result.reply });
+      if (history.length > 12) history = history.slice(-12);
+      await speakNatural(result.reply, result.tool);
+    } catch (err) {
+      playChime("error");
+      setState("standby", "erro ao consultar IA", err.message);
+    }
   }
 
   // MARK: - Settings Modal
@@ -768,6 +935,7 @@ SEMPRE responda em JSON válido:
   function openSettings() {
     els.setProvider.value = settings.provider;
     els.setModel.value = settings.model;
+    if (els.setVoice) els.setVoice.value = settings.voice || "Aoede";
     els.setApiKey.value = settings.apiKey;
     els.setWakeWords.value = settings.wakeWordsRaw;
     els.setCity.value = settings.city;
@@ -783,6 +951,7 @@ SEMPRE responda em JSON válido:
   function closeSettings() {
     settings.provider = els.setProvider.value;
     settings.model = els.setModel.value.trim() || (settings.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
+    if (els.setVoice) settings.voice = els.setVoice.value;
     settings.apiKey = els.setApiKey.value.trim();
     settings.wakeWordsRaw = els.setWakeWords.value.trim() || defaultSettings.wakeWordsRaw;
     settings.city = els.setCity.value.trim() || "São Paulo";
@@ -793,7 +962,6 @@ SEMPRE responda em JSON válido:
     saveSettings();
     els.settingsModal.classList.remove("open");
     updateWakeLock();
-    if (hubRunning) resumeIdle();
   }
 
   els.setProvider.addEventListener("change", () => {
@@ -804,19 +972,17 @@ SEMPRE responda em JSON válido:
   els.closeSettingsBtn.onclick = closeSettings;
 
   els.testAiBtn.onclick = async () => {
-    settings.provider = els.setProvider.value;
-    settings.model = els.setModel.value.trim() || (settings.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
-    settings.apiKey = els.setApiKey.value.trim();
-    saveSettings();
-
+    closeSettings();
+    openSettings();
     if (!settings.apiKey) {
       els.aiTestStatus.textContent = "Cole sua chave do Google AI Studio primeiro.";
       return;
     }
-
     els.aiTestStatus.textContent = "Testando...";
     try {
-      const raw = await callAI("Diga apenas: Aura conectada com sucesso!");
+      const raw = settings.provider === "openai"
+        ? await callOpenAIText("Diga apenas: Aura conectada com sucesso!")
+        : await callGemini({ text: "Diga apenas: Aura conectada com sucesso!" });
       const res = await interpretAndRun(raw);
       els.aiTestStatus.textContent = `✓ ${res.reply}`;
       els.aiTestStatus.style.color = "var(--green)";
@@ -828,9 +994,12 @@ SEMPRE responda em JSON válido:
 
   els.testAudioBtn.onclick = () => {
     unlockIOSAudioSync();
-    playChime("wake");
+    settings.provider = els.setProvider.value;
+    if (els.setVoice) settings.voice = els.setVoice.value;
+    settings.apiKey = els.setApiKey.value.trim();
+    saveSettings();
     els.settingsModal.classList.remove("open");
-    speak("Olá, eu sou a Aura. Sua JBL está pronta.", resumeIdle);
+    speakNatural("Olá! Eu sou a Aura. Agora minha voz está natural e pronta para conversar na sua JBL.");
   };
 
   els.syncHaBtn.onclick = () => {
@@ -851,14 +1020,21 @@ SEMPRE responda em JSON válido:
     renderWebhooksSettings();
   };
 
-  // MARK: - Orb & Optional Keyboard Drawer
+  // MARK: - Orb Tap & Keyboard Drawer
 
   els.voiceOrb.onclick = () => {
+    unlockIOSAudioSync();
+    updateWakeLock();
     els.textForm.classList.remove("open");
-    if (state === "listening" || state === "speaking") {
-      interruptAll();
-    } else {
-      startCommandCapture();
+
+    if (state === "listening") {
+      // Toque novamente para enviar imediatamente
+      stopVoiceRecording();
+    } else if (state === "speaking") {
+      stopPlayback();
+      setState("standby", "toque para falar", "");
+    } else if (state === "standby") {
+      startVoiceRecording();
     }
   };
 
@@ -874,9 +1050,8 @@ SEMPRE responda em JSON válido:
     els.textInput.value = "";
     els.textForm.classList.remove("open");
     unlockIOSAudioSync();
-    stopRecognition(false);
-    window.speechSynthesis?.cancel();
-    handleCommand(val);
+    stopPlayback();
+    handleTextCommand(val);
   };
 
   if ("speechSynthesis" in window) {

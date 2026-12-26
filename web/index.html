@@ -84,13 +84,26 @@
           Chave da API (salva apenas neste iPhone)
           <input id="setApiKey" type="password" placeholder="AIza..." />
         </label>
+        <label>
+          Voz neural (Gemini TTS)
+          <select id="setVoice">
+            <option value="Aoede">Aoede (feminina · calorosa)</option>
+            <option value="Kore">Kore (feminina · clara)</option>
+            <option value="Zephyr">Zephyr (feminina · suave)</option>
+            <option value="Puck">Puck (masculina · leve)</option>
+            <option value="Charon">Charon (masculina · calma)</option>
+            <option value="Fenrir">Fenrir (masculina · grave)</option>
+          </select>
+        </label>
         <div class="action-row">
           <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="pill-btn">Gerar chave AI Studio</a>
           <button id="testAiBtn" type="button" class="pill-btn">Testar Gemini</button>
-          <button id="testAudioBtn" type="button" class="pill-btn">Testar som JBL</button>
+          <button id="testAudioBtn" type="button" class="pill-btn">Testar voz JBL</button>
         </div>
         <div id="aiTestStatus" class="status-note"></div>
       </div>
+
+      <audio id="auraPlayer" playsinline style="display:none;"></audio>
 
       <div class="field-group">
         <h3>Voz &amp; Tela</h3>
